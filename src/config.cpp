@@ -76,6 +76,7 @@ Configuration loadConfiguration(const std::filesystem::path& source,Configuratio
     cfg.collision.damageActors=integer("Collision","DamageActors",cfg.collision.damageActors,1)!=0;
     cfg.awuCompatibility=integer("Compatibility","AWU",cfg.awuCompatibility,1)!=0;
     cfg.glideEnabled=integer("Glide","Enabled",cfg.glideEnabled,1)!=0;
+    cfg.chineseInterface = integer("General", "ChineseInterface", cfg.chineseInterface, 1) != 0;
     cfg.logSamples = integer("General", "DetailedLogging", cfg.logSamples, 1) != 0;
     cfg.lowerBodyEnabled=integer("LowerBody","Enabled",cfg.lowerBodyEnabled,1)!=0;
     cfg.lowerBodyBlendIn=number("LowerBody","BlendInSeconds",cfg.lowerBodyBlendIn,0.05f,2);
@@ -89,6 +90,8 @@ Configuration loadConfiguration(const std::filesystem::path& source,Configuratio
     relaxation.damping=number("LowerBody","SwingDamping",relaxation.damping,0,40);
     relaxation.inertia=number("LowerBody","SwingInertia",relaxation.inertia,0,3);
     cfg.faceFlight=integer("Compatibility","TDMFlightFacing",cfg.faceFlight,1)!=0;
+    cfg.controlFlightFacing=integer("Flight","ControlFlightFacing",cfg.controlFlightFacing,1)!=0;
+    cfg.wingbeatPropulsion=integer("Flight","WingbeatPropulsion",cfg.wingbeatPropulsion,1)!=0;
     cfg.muteFlightFootsteps=integer("Compatibility","MuteFlightFootsteps",cfg.muteFlightFootsteps,1)!=0;
     cfg.muteFlightSprintBreath=integer("Compatibility","MuteFlightSprintBreath",cfg.muteFlightSprintBreath,1)!=0;
     cfg.armedFlightIdle=integer("Compatibility","ArmedFlightIdle",cfg.armedFlightIdle,1)!=0;
@@ -98,17 +101,24 @@ Configuration loadConfiguration(const std::filesystem::path& source,Configuratio
     cfg.tuning.endFlightOnGround=integer("Flight","EndFlightOnGround",cfg.tuning.endFlightOnGround,1)!=0;
     cfg.tuning.groundWingIdle=integer("Flight","GroundWingIdle",cfg.tuning.groundWingIdle,1)!=0;
     cfg.poseWhenArmed = integer("Compatibility", "PoseWhenWeaponsDrawn", cfg.poseWhenArmed, 1) != 0;
-    cfg.modeKey = integer("Keyboard", "CycleMode", cfg.modeKey, 255);
-    cfg.landKey = integer("Keyboard", "Land", cfg.landKey, 255);
-    cfg.descendKey = integer("Keyboard", "Descend", cfg.descendKey, 255);
+    constexpr auto lastMouseButton = SKSE::InputMap::kMacro_MouseWheelOffset - 1;
+    cfg.modeKey = integer("Keyboard", "CycleMode", cfg.modeKey, lastMouseButton);
+    cfg.landKey = integer("Keyboard", "Land", cfg.landKey, lastMouseButton);
+    cfg.descendKey = integer("Keyboard", "Descend", cfg.descendKey, lastMouseButton);
+    // A pre-Stunt INI may already use X. Leave that action in control, including
+    // when startup must read the original file after a blocked migration.
+    for (const auto key : {cfg.modeKey, cfg.landKey, cfg.descendKey})
+        if (key == cfg.stuntKey) cfg.stuntKey = 0;
+    cfg.stuntKey = integer("Keyboard", "Stunt", cfg.stuntKey, lastMouseButton);
     cfg.padMode = integer("Gamepad", "CycleMode", cfg.padMode, 65535);
     cfg.padLand = integer("Gamepad", "Land", cfg.padLand, 65535);
     cfg.padDescend = integer("Gamepad", "Descend", cfg.padDescend, 65535);
-    for(const auto binding:{&cfg.padMode,&cfg.padLand,&cfg.padDescend})if(!validGamepadButton(*binding)){
+    cfg.padStunt = integer("Gamepad", "Stunt", cfg.padStunt, 65535);
+    for(const auto binding:{&cfg.padMode,&cfg.padLand,&cfg.padDescend,&cfg.padStunt})if(!validGamepadButton(*binding)){
         invalid(fmt::format("Unsupported gamepad binding: code={}; expected a single supported button or 0",*binding));*binding=0;
     }
-    for (const auto keys : {std::array{&cfg.modeKey,&cfg.landKey,&cfg.descendKey},
-                            std::array{&cfg.padMode,&cfg.padLand,&cfg.padDescend}}) {
+    for (const auto keys : {std::array{&cfg.modeKey,&cfg.landKey,&cfg.descendKey,&cfg.stuntKey},
+                            std::array{&cfg.padMode,&cfg.padLand,&cfg.padDescend,&cfg.padStunt}}) {
         for (std::size_t i = 0; i < keys.size(); ++i) {
             for (std::size_t j = i + 1; j < keys.size(); ++j) {
                 if(*keys[i]!=0&&*keys[i]==*keys[j]){
@@ -146,10 +156,28 @@ Configuration loadConfiguration(const std::filesystem::path& source,Configuratio
     // tuned main-INI value; the canonical rewrite emits only the new key.
     if(mainText("Flight","DescentSpeed","").empty()&&!mainText("Flight","GroundDescentSpeed","").empty())
         cfg.tuning.descentSpeed=number("Flight","GroundDescentSpeed",cfg.tuning.descentSpeed,.5f,8.f);
+    auto& hover=cfg.hoverTiming;
+    hover.upstrokeSeconds=number("FreeFlight","UpstrokeSeconds",hover.upstrokeSeconds,0.1f,3);
+    hover.downstrokeSeconds=number("FreeFlight","DownstrokeSeconds",hover.downstrokeSeconds,0.08f,2);
+    hover.recoveryRate=number("FreeFlight","RecoveryRate",hover.recoveryRate,0.2f,2);
     // Startup reads and live menu edits share exactly the same ranges/defaults.
-    for(const auto& setting:liveFloatSettings)
-        setting.value(cfg)=number(setting.section,setting.key,setting.value(cfg),setting.minimum,setting.maximum);
-    auto& t = cfg.tuning;
+    auto& t=cfg.tuning;
+    for(const auto& setting:liveFloatSettings){
+        auto& value=setting.value(cfg);
+        // Legacy builds allowed a full fold beyond the camera's maximum pitch.
+        const bool fold=&value==&t.sprint.fullFoldAngle;
+        value=number(setting.section,setting.key,value,setting.minimum,fold?89.f:setting.maximum);
+        if(fold&&value>sprint::maxFoldAngle){
+            if(!options.recoverInvalidSettings)throw std::runtime_error("FullFoldAngle exceeds maximum flight pitch");
+            if(options.recoveredSettings)*options.recoveredSettings=true;
+            SKSE::log::warn("FullFoldAngle={} exceeds flight pitch. Using {} in memory only",value,sprint::maxFoldAngle);
+            value=sprint::maxFoldAngle;
+        }
+    }
+    if(!sprint::foldAnglesOrdered(t.sprint)){
+        invalid(fmt::format("FullFoldAngle={} must exceed DiveAngle={} by at least 1 degree",t.sprint.fullFoldAngle,t.sprint.diveAngle));
+        t.sprint.fullFoldAngle=sprint::Settings{}.fullFoldAngle;
+    }
     t.flapOnHighSpeedEntry=integer("Wings","FlapOnHighSpeedEntry",t.flapOnHighSpeedEntry,1)!=0;
 
 
@@ -207,6 +235,7 @@ Configuration loadConfiguration(const std::filesystem::path& source,Configuratio
         profile.flapSequence = read(path, "Timing", "FlapSequence", profile.flapSequence.c_str());
         profile.glideSequence = read(path, "Timing", "FastSequence", profile.glideSequence.c_str());
         profile.spreadSequence = read(path, "Timing", "SpreadSequence", profile.spreadSequence.c_str());
+        profile.foldSequence = read(path, "Timing", "FoldSequence", profile.foldSequence.c_str());
         auto& timing=profile.timing;
         timing.expandSeconds=readNumber(path,"Timing","ExpandSeconds",0.32f,0.05f,1.0f);
         timing.upstrokeSeconds=readNumber(path,"Timing","UpstrokeSeconds",0.40f,0.10f,2.0f);

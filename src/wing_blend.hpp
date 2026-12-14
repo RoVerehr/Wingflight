@@ -46,10 +46,10 @@ class WingBlend {
 public:
     void reset(float initial=1) { value_=initial; velocity_=0; }
     float value() const { return value_; }
-    float update(float dt, bool flap, float responseSeconds) {
-        if (!std::isfinite(dt) || dt<=0 || !std::isfinite(responseSeconds) || responseSeconds<=0) { return value_; }
+    float update(float dt, float target, float responseSeconds) {
+        if (!std::isfinite(dt) || dt<=0 || !std::isfinite(responseSeconds) || responseSeconds<=0 || !std::isfinite(target)) { return value_; }
+        target=std::clamp(target,0.f,1.f);
         dt=std::min(dt,0.1f);
-        const float target=flap?1.0f:0.0f;
         const float omega=6.0f/responseSeconds;
         const float delta=value_-target, c=velocity_+omega*delta, decay=std::exp(-omega*dt);
         value_=target+(delta+c*dt)*decay;

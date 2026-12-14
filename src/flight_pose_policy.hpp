@@ -8,6 +8,19 @@ inline constexpr std::array<std::string_view,3> defaults{
     "animations/openanimationreplacer/wingflight flight poses/hover/hover.hkx",
     "animations/openanimationreplacer/wingflight flight poses/forward flight/forwardflight.hkx",
     "animations/openanimationreplacer/wingflight flight poses/fast flight/fastflight.hkx"};
+inline constexpr std::array<std::string_view,3> femaleDefaults{
+    "animations/openanimationreplacer/wingflight flight poses/female/hover.hkx",
+    "animations/openanimationreplacer/wingflight flight poses/female/forwardflight.hkx",
+    "animations/openanimationreplacer/wingflight flight poses/female/fastflight.hkx"};
+inline constexpr std::array<std::string_view,3> maleDefaults{
+    "animations/openanimationreplacer/wingflight flight poses/male/hover.hkx",
+    "animations/openanimationreplacer/wingflight flight poses/male/forwardflight.hkx",
+    "animations/openanimationreplacer/wingflight flight poses/male/fastflight.hkx"};
+// Unconditional bindings. OAR can still replace these for either sex or a custom condition.
+inline constexpr std::array<std::string_view,3> basePoses{
+    "animations/wingflight/base/hover.hkx",
+    "animations/wingflight/base/forwardflight.hkx",
+    "animations/wingflight/base/fastflight.hkx"};
 inline constexpr std::array<std::string_view,3> resources{
     "animations/openanimationreplacer/flyinganimationresource/animations/male/mt_idle.hkx",
     "animations/openanimationreplacer/flyinganimationresource/animations/male/mt_runforward.hkx",
@@ -19,6 +32,7 @@ inline std::array<std::string_view,3> resolveDefaults(Exists exists){
     std::array<std::string_view,3> paths{};
     for(unsigned mode=0;mode<paths.size();++mode){
         if(exists(defaults[mode]))paths[mode]=defaults[mode];
+        else if(exists(basePoses[mode]))paths[mode]=basePoses[mode];
         else if(exists(resources[mode]))paths[mode]=resources[mode];
     }
     if(paths[2].empty())paths[2]=paths[1];
@@ -37,9 +51,14 @@ inline int nativeMode(std::string_view path){
     if(path=="mt_idle.hkx"||path=="mt_turnleft60.hkx"||path=="mt_turnright60.hkx"
         ||path=="mt_turnleft180.hkx"||path=="mt_turnright180.hkx")return 0;
     if(path=="mt_sprintforward.hkx")return 2;
-    constexpr std::array directions{"forward","backward","left","right","forwardleft","forwardright","backwardleft","backwardright"};
+    if(!path.ends_with(".hkx"))return -1;
+    path.remove_suffix(4);
+    if(path.starts_with("mt_walk"))path.remove_prefix(7);
+    else if(path.starts_with("mt_run"))path.remove_prefix(6);
+    else return -1;
+    constexpr std::array<std::string_view,8> directions{"forward","backward","left","right","forwardleft","forwardright","backwardleft","backwardright"};
     for(auto direction:directions)
-        if(path==std::string("mt_walk")+direction+".hkx"||path==std::string("mt_run")+direction+".hkx")return 1;
+        if(path==direction)return 1;
     return -1;
 }
 inline int graphMode(float speed,bool sprinting){return sprinting?3:speed>0.1f?2:1;}
@@ -63,7 +82,7 @@ inline bool binding(std::string_view path,unsigned mode){
     if(mode>=slots.size())return false;
     constexpr std::string_view dataPrefix="data/meshes/actors/character/";
     if(path.starts_with(dataPrefix))path.remove_prefix(dataPrefix.size());
-    if(path==slots[mode]||path==defaults[mode]||path==resources[mode])return true;
+    if(path==slots[mode]||path==defaults[mode]||path==basePoses[mode]||path==resources[mode])return true;
     constexpr std::string_view prefix="animations/openanimationreplacer/";
     const auto oar=path.find(prefix);
     if(oar==std::string_view::npos)return false;

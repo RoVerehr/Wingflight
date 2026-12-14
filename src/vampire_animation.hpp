@@ -42,6 +42,10 @@ public:
     template<class T>T get(std::size_t p)const{require(range(p,sizeof(T)),"read bounds");T v;std::memcpy(&v,bytes.data()+p,sizeof(T));return v;}
     std::uint32_t u(std::size_t p)const{return get<std::uint32_t>(p);}
     std::size_t ptr(std::size_t p)const{auto i=pointers.find(p);require(i!=pointers.end(),"missing pointer fixup");return i->second;}
+    std::string optionalText(std::size_t field)const{
+        if(pointers.contains(field))return text(ptr(field));
+        require(get<std::uint64_t>(field)==0,"unresolved string pointer");return {};
+    }
     std::string text(std::size_t p)const{require(range(p,1),"string bounds");std::size_t n=0;
         while(range(p+n,1)&&bytes[p+n]&&n<2048)++n;
         require(n<2048&&range(p+n,1),"unterminated string");return {reinterpret_cast<const char*>(bytes.data()+p),n};}
@@ -58,27 +62,39 @@ private:
     std::map<std::size_t,std::string> classes;
 };
 
-struct Curve {
+template<class T> struct Spline {
     unsigned degree{};
     std::vector<std::uint8_t> knots;
-    std::vector<legs::Quaternion> control;
-    legs::Quaternion at(float f)const{
+    std::vector<T> control;
+    template<class Mix> T evaluate(float f,Mix mix)const{
         if(knots.empty())return control.front();
         f=std::clamp(f,float(knots[degree]),float(knots[control.size()]));
         std::size_t span=control.size()-1;
         if(f<knots[control.size()]){
             const auto it=std::upper_bound(knots.begin()+degree,knots.begin()+control.size()+1,f);
             span=std::size_t(it-knots.begin()-1);}
-        // Standard de Boor evaluation in quaternion component space. Normalize
-        // afterwards, matching the spline format's unit orientation semantics.
-        std::array<legs::Quaternion,5> d{};
+        std::array<T,5> d{};
         for(unsigned j=0;j<=degree;++j)d[j]=control[span-degree+j];
         for(unsigned r=1;r<=degree;++r)for(unsigned j=degree;j>=r;--j){
             const auto i=span-degree+j;float den=float(knots[i+degree-r+1])-knots[i];
             const float a=den>0?(f-knots[i])/den:0;
-            const auto x=d[j-1],y=d[j];d[j]={x.x+(y.x-x.x)*a,x.y+(y.y-x.y)*a,x.z+(y.z-x.z)*a,x.w+(y.w-x.w)*a};}
-        return legs::normalized(d[degree]);
+            d[j]=mix(d[j-1],d[j],a);}
+        return d[degree];
     }
+};
+struct Curve : Spline<legs::Quaternion> {
+    legs::Quaternion at(float f)const{
+        if(knots.empty())return control.front();
+        return legs::normalized(evaluate(f,[](legs::Quaternion x,legs::Quaternion y,float a){
+            return legs::Quaternion{x.x+(y.x-x.x)*a,x.y+(y.y-x.y)*a,x.z+(y.z-x.z)*a,x.w+(y.w-x.w)*a};}));
+    }
+};
+using XYZ=std::array<float,3>;
+struct VectorCurve : Spline<XYZ> {
+    XYZ at(float f)const{return evaluate(f,[](XYZ x,XYZ y,float a){
+        for(int i=0;i<3;++i)x[i]=std::lerp(x[i],y[i],a);
+        return x;
+    });}
 };
 class Stream {
 public:
@@ -86,7 +102,7 @@ public:
     template<class T>T get(){Packfile::require(pos<=bytes.size()&&sizeof(T)<=bytes.size()-pos,"spline read bounds");T v;std::memcpy(&v,bytes.data()+pos,sizeof(v));pos+=sizeof(v);return v;}
     void skip(std::size_t n){Packfile::require(pos<=bytes.size()&&n<=bytes.size()-pos,"spline skip bounds");pos+=n;}
     void align(unsigned n){skip((n-pos%n)%n);}
-    unsigned header(Curve& c){const auto count=get<std::uint16_t>()+1u;c.degree=get<std::uint8_t>();
+    template<class C> unsigned header(C& c){const auto count=get<std::uint16_t>()+1u;c.degree=get<std::uint8_t>();
         Packfile::require(count<=256&&count>c.degree&&c.degree<=4,"spline degree/control count");
         c.knots.resize(count+c.degree+1);for(auto& k:c.knots)k=get<std::uint8_t>();
         Packfile::require(std::is_sorted(c.knots.begin(),c.knots.end())&&c.knots[c.degree]<c.knots[count],"spline knots");return count;}
@@ -95,6 +111,30 @@ public:
         if(flags&0x70){Curve c;count=header(c);align(4);}
         for(unsigned axis=0;axis<3;++axis){if(flags&(0x10u<<axis)){skip(8);++axes;}else if(flags&(1u<<axis))skip(4);}
         skip(std::size_t(count)*axes*(quant+1));
+    }
+    VectorCurve readVector(unsigned flags,unsigned quant,float fallback){
+        Packfile::require(quant<=1&&!(flags&0x88),"vector encoding");
+        VectorCurve curve;
+        unsigned count=1;
+        if(flags&0x70){count=header(curve);align(4);}
+        XYZ base{fallback,fallback,fallback},lo{},hi{};
+        for(unsigned i=0;i<3;++i){
+            if(flags&(0x10u<<i)){lo[i]=get<float>();hi[i]=get<float>();}
+            else if(flags&(1u<<i))base[i]=get<float>();
+        }
+        curve.control.reserve(count);
+        for(unsigned k=0;k<count;++k){
+            auto value=base;
+            for(unsigned i=0;i<3;++i){
+                if(flags&(0x10u<<i)){
+                    const float u=quant?get<std::uint16_t>()/65535.f:get<std::uint8_t>()/255.f;
+                    value[i]=std::lerp(lo[i],hi[i],u);
+                }
+                Packfile::require(std::isfinite(value[i]),"nonfinite vector key");
+            }
+            curve.control.push_back(value);
+        }
+        return curve;
     }
     legs::Quaternion quaternion(unsigned quant){
         if(quant==1){std::uint64_t v=0;for(unsigned i=0;i<5;++i)v|=std::uint64_t(get<std::uint8_t>())<<(8*i);
@@ -117,6 +157,16 @@ private:std::span<const std::uint8_t> bytes;std::size_t pos{};
 };
 struct Skeleton {
     std::vector<std::string> names;
+    static Skeleton readNamed(std::span<const std::uint8_t> bytes,std::string_view name){
+        Packfile file(bytes);Skeleton result;
+        for(auto s:file.objects("hkaSkeleton")){
+            if(file.text(file.ptr(s+0x10))!=name)continue;
+            Packfile::require(result.names.empty(),"ambiguous reference skeleton");
+            const auto bones=file.array(s+0x28,16,1024);const auto start=file.ptr(s+0x28);
+            for(std::size_t i=0;i<bones.size()/16;++i)result.names.push_back(file.text(file.ptr(start+16*i)));
+        }
+        Packfile::require(!result.names.empty(),"matching reference skeleton absent");return result;
+    }
     static Skeleton read(std::span<const std::uint8_t> bytes){Packfile p(bytes);Skeleton chosen;
         // skeleton.hkx contains both animation and reduced ragdoll skeletons.
         // Select the full wing-bearing skeleton by names, never object order.
@@ -131,8 +181,9 @@ struct Skeleton {
 struct Animation {
     float duration{};unsigned frames{};
     std::vector<Curve> rotations;
+    std::vector<VectorCurve> translations,scales;
     std::vector<std::uint16_t> boneIndices;
-    static Animation read(std::span<const std::uint8_t> bytes,const Skeleton& skeleton){
+    static Animation read(std::span<const std::uint8_t> bytes,const Skeleton& skeleton,bool fullPose=false){
         Packfile p(bytes);const auto a=p.object("hkaSplineCompressedAnimation"),b=p.object("hkaAnimationBinding");
         Animation out;out.duration=p.get<float>(a+0x14);out.frames=p.u(a+0x38);const auto tracks=p.u(a+0x18);
         Packfile::require(std::isfinite(out.duration)&&out.duration>0&&out.duration<60&&out.frames>=2&&out.frames<=256,"animation time/frame count");
@@ -140,7 +191,8 @@ struct Animation {
         Packfile::require(p.ptr(b+0x18)==a&&p.get<std::uint8_t>(b+0x40)==0,"binding normal blend");
         const auto indices=p.array(b+0x20,2,1024);out.boneIndices.resize(tracks);
         if(indices.empty()){
-            Packfile::require(tracks==skeleton.names.size(),"identity binding track count");
+            // Track i drives bone i. Extended skeletons such as XP32 append bones that the clip leaves alone.
+            Packfile::require(tracks<=skeleton.names.size(),"identity binding track count");
             for(unsigned i=0;i<tracks;++i)out.boneIndices[i]=static_cast<std::uint16_t>(i);
         }else{
             Packfile::require(indices.size()/2==tracks,"binding track count");
@@ -148,7 +200,12 @@ struct Animation {
         Stream data(p.array(a+0x98,1,8*1024*1024));std::vector<std::array<unsigned,4>> masks;
         for(unsigned i=0;i<tracks;++i){const auto q=data.get<std::uint8_t>();masks.push_back({q,data.get<std::uint8_t>(),data.get<std::uint8_t>(),data.get<std::uint8_t>()});}
         data.align(4);out.rotations.reserve(tracks);
-        for(const auto& h:masks){data.vector(h[1],h[0]&3);data.align(4);out.rotations.push_back(data.rotation(h[2],(h[0]>>2)&15));data.align(4);data.vector(h[3],h[0]>>6);data.align(4);}
+        for(const auto& h:masks){
+            if(fullPose)out.translations.push_back(data.readVector(h[1],h[0]&3,0));else data.vector(h[1],h[0]&3);
+            data.align(4);out.rotations.push_back(data.rotation(h[2],(h[0]>>2)&15));data.align(4);
+            if(fullPose)out.scales.push_back(data.readVector(h[3],h[0]>>6,1));else data.vector(h[3],h[0]>>6);
+            data.align(4);
+        }
         return out;
     }
     legs::Quaternion sample(std::size_t track,float phase)const{

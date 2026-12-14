@@ -1,12 +1,18 @@
 #include "wing_models.hpp"
+#include "callback_slot.hpp"
 #include "wing_appearance.hpp"
 #include "wing_runtime.hpp"
 #include "logging.hpp"
 #include "wing_runtime_policy.hpp"
+#include "wing_airflow.hpp"
+#include "armed_bank.hpp"
 #include "wings.hpp"
 #include "runtime_support.hpp"
 #include "diagnostics.hpp"
 #include "jump_wing_preview.hpp"
+#include "sprint_wing_pose.hpp"
+#include "stunt_wing_pose.hpp"
+#include "brake_flight.hpp"
 #include <RE/H/hkbContext.h>
 #include <RE/H/hkbBehaviorGraphData.h>
 #include <RE/N/NiKeyBasedInterpolator.h>
@@ -23,9 +29,23 @@ struct Track {
     RE::NiPointer<RE::NiAVObject> node;
     std::array<RE::NiPointer<RE::NiInterpolator>,3> samplers;
     legs::Quaternion flutterCenter;
+    std::array<legs::Quaternion,2> strokeCenters{};
+    int steeringSide{}; // -1 left, +1 right on the wing model.
+    airflow::Joint flexJoint{};
+    bool forearm{};
+    std::array<float,3> span{};
+    std::array<bool,2> steerAmplitude{};
     Sample reference;
     RE::NiTransform before,output;
     bool wrote{};
+    // Sprint (WF-066): exported Blender deltas and the private AWU fold sampler.
+    const sprint_keys::LoopTrack* smallFlap{};
+    const brake_keys::Track* brake{};
+    const sprint_keys::PoseTrack* glide{};
+    std::size_t stuntJoint{stunt_wings::jointCount};
+    Sample stuntBase{};
+    RE::NiPointer<RE::NiInterpolator> foldSampler;
+    Sample foldStart;
 };
 struct State {
     const void* owner{};
@@ -36,6 +56,11 @@ struct State {
     RE::BSTSmartPointer<RE::BSAnimationGraphManager> graph;
     std::vector<const RE::hkbCharacter*> characters;
     std::vector<Track> tracks;
+    steering::Motion steering;
+    airflow::Motion airflowMotion;
+    steering::ManeuverPose action;
+    // Resolve once. Pose the shoulder before the wrist so its parent basis is current.
+    std::array<int,6> steeringJoints{-1,-1,-1,-1,-1,-1};
     std::array<visual::Clock,3> clocks;
     std::array<float,3> begin{},originalRates{};
     WaveWeights desired{},displayed{};
@@ -48,6 +73,9 @@ struct State {
     bool releasing{},cancelled{};
     float releaseSeconds{},releaseWeight{};
     unsigned samples{},audioSamples{};
+    float sprintOwn{},sprintFold{},sprintFlutter{1},foldBegin{},foldDuration{};
+    float brakeTime{-1},brakeWeight{},brakeRetarget{},brakeBase{-1};
+    stunt_wings::Sample stuntPose,stuntCrest;
 };
 std::mutex registryMutex;
 std::unordered_map<RE::NiMultiTargetTransformController*,std::shared_ptr<State>> controllers;
@@ -107,7 +135,7 @@ RE::NiMatrix3 parentRotation(RE::NiAVObject* node,RE::NiAVObject* root){
     return out;
 }
 void angleOverlay(State& s){
-    const float total=std::clamp(s.pitch,0.0f,90.0f)*0.01745329252f*s.displayed.flap;
+    const float total=std::clamp(s.pitch,0.0f,90.0f)*0.01745329252f*s.displayed.flap*(1-s.action.brakeStroke);
     if(total==0)return;
     const auto lateral=s.root->world.rotate*RE::NiPoint3(1,0,0);
     for(const auto name:{"NPC LUpArm1","NPC LUpArm2","NPC RUpArm1","NPC RUpArm2"}){
@@ -121,6 +149,151 @@ void angleOverlay(State& s){
             {value.qx,value.qy,value.qz,value.w});value.w=q.w;value.qx=q.x;value.qy=q.y;value.qz=q.z;
         writeTransform(node->local,value);found->output=node->local;
     }
+}
+void directionOverlay(State& s,float ownership){
+    const auto& pose=s.steering.pose();
+    for(unsigned i=0;i<s.steeringJoints.size();++i){
+        const int index=s.steeringJoints[i];
+        if(index<0)continue;
+        auto& track=s.tracks[index];
+        const unsigned joint=i%3;
+        const float part=joint==0?.4f:.6f;
+        const float sweep=track.steeringSide*ownership*(joint==2?pose.tipSweep*(1-s.action.brakeStroke):
+            part*steering::actionSweep(pose.sweep,s.action));
+        const float ordinaryRoll=(joint==2?pose.tipRoll:part*pose.roll)*(1-s.action.brakeStroke);
+        const float roll=ownership*(ordinaryRoll-(joint==2?0:part*track.steeringSide*s.action.raise));
+        const float pitch=joint==0?ownership*s.action.brakePitch:0.f;
+        if(std::abs(sweep)+std::abs(roll)+std::abs(pitch)<.001f)continue;
+        auto* node=track.node.get();
+        const auto basis=parentRotation(node,s.root.get()).Transpose()*s.root->world.rotate;
+        const auto vertical=basis*RE::NiPoint3(0,0,1),forward=basis*RE::NiPoint3(0,1,0);
+        auto v=readTransform(node->local);
+        auto rotation=legs::bankAroundAxis({v.qx,v.qy,v.qz,v.w},sweep,vertical.x,vertical.y,vertical.z);
+        rotation=legs::bankAroundAxis(rotation,roll,forward.x,forward.y,forward.z);
+        if(pitch!=0){
+            const auto lateral=basis*RE::NiPoint3(1,0,0);
+            rotation=legs::bankAroundAxis(rotation,pitch,lateral.x,lateral.y,lateral.z);
+        }
+        v.w=rotation.w;v.qx=rotation.x;v.qy=rotation.y;v.qz=rotation.z;
+        writeTransform(node->local,v);track.output=node->local;
+    }
+}
+// Resolve the actual wrist path from this pass's local poses. Previous world
+// matrices include the body's movement, banking and an extra frame of delay.
+RE::NiPoint3 rootPosition(RE::NiAVObject* node,RE::NiAVObject* root){
+    auto p=node->local.translate;
+    unsigned depth=0;
+    for(auto parent=node->parent;parent&&parent!=root&&depth<64;parent=parent->parent,++depth)
+        p=parent->local*p;
+    return p;
+}
+airflow::Wrist wristDirection(State& s,int index){
+    const auto point=[&](int joint){
+        return rootPosition(s.tracks[s.steeringJoints[joint]].node.get(),s.root.get());
+    };
+    const auto span=point(index+2)-point(index);
+    const float length=span.Length();
+    if(!(length>.01f)||!std::isfinite(length))return {};
+    return {span.y/length,span.z/length};
+}
+void airflowOverlay(State& s,float owned){
+    auto& air=s.airflowMotion;
+    if(!air.enabled()||s.releasing||s.previewing||s.previewHandoff)return;
+    const auto axes=airflow::plane(s.sprintOwn);
+    if(air.pending())air.observe(axes,wristDirection(s,0),wristDirection(s,3));
+    const float gain=owned*airflow::exposure(s.sprintOwn*s.sprintFold,s.brakeWeight,s.stuntPose.weight);
+    if(!(gain>.0001f))return;
+    for(auto& t:s.tracks){
+        if(t.flexJoint==airflow::Joint::none)continue;
+        const float degrees=air.degrees(t.steeringSide,t.flexJoint)*gain;
+        if(std::abs(degrees)<.0001f)continue;
+        const auto axis=parentRotation(t.node.get(),s.root.get()).Transpose()*
+            (s.root->world.rotate*RE::NiPoint3(0,axes.forwardY,axes.forwardZ));
+        auto v=readTransform(t.node->local);
+        const auto q=legs::bankAroundAxis({v.qx,v.qy,v.qz,v.w},degrees,axis.x,axis.y,axis.z);
+        v.w=q.w;v.qx=q.x;v.qy=q.y;v.qz=q.z;
+        writeTransform(t.node->local,v);t.output=t.node->local;
+    }
+}
+Sample trackSample(State& s,Track& track,unsigned clip,float phase){
+    Sample value{};
+    const float time=s.begin[clip]+phase*s.clocks[clip].duration;
+    auto& output=*reinterpret_cast<RE::NiQuatTransform*>(&value);
+    if(track.samplers[clip]->Update1(time,track.node.get(),output))return visual::validSample(value,track.reference,track.node.get());
+    diagnostic::report("sample.update-failed","use reference pose",track.samplers[clip].get(),track.node->name.c_str(),time);
+    return track.reference;
+}
+// The stunt keys already include the staggered shoulder, wrist and finger
+// motion. The fold also slides the collars and shrinks the elbow, relative
+// to this model's own unsteered spread.
+void stuntOverlay(State& s,float owned){
+    const auto& pose=s.stuntPose;
+    if(!(pose.weight*owned>0))return;
+    for(auto& t:s.tracks){
+        if(t.stuntJoint==stunt_wings::jointCount)continue;
+        const auto v=pose.overlay(t.stuntJoint,t.stuntBase,readTransform(t.node->local),owned,s.stuntCrest);
+        writeTransform(t.node->local,v);t.output=t.node->local;
+    }
+}
+// Sprint brake from the Blender work file: the exported delta on this wing's own hover
+// clip pose at the handoff phase, over the ordinary flight and steering overlays.
+void brakeOverlay(State& s,float owned){
+    const float w=s.brakeWeight*owned;
+    if(!(w>0)||s.brakeTime<0)return;
+    for(auto& t:s.tracks){
+        if(!t.brake)continue;
+        const auto base=trackSample(s,t,0,s.brakeBase>=0?s.brakeBase:brake_keys::joinPhase);
+        const auto target=legs::multiply(brake::wingDelta(*t.brake,s.brakeTime,s.brakeRetarget),{base.qx,base.qy,base.qz,base.w});
+        auto v=readTransform(t.node->local);
+        const auto q=legs::blend({v.qx,v.qy,v.qz,v.w},target,w);
+        v.w=q.w;v.qx=q.x;v.qy=q.y;v.qz=q.z;
+        writeTransform(t.node->local,v);t.output=t.node->local;
+    }
+}
+Sample foldSample(State& s,Track& track,float progress){
+    Sample value{};
+    const float time=s.foldBegin+std::clamp(progress,0.f,1.f)*s.foldDuration;
+    auto& output=*reinterpret_cast<RE::NiQuatTransform*>(&value);
+    if(track.foldSampler->Update1(time,track.node.get(),output))return visual::validSample(value,track.foldStart,track.node.get());
+    diagnostic::report("sample.fold-update-failed","use fold start pose",track.foldSampler.get(),track.node->name.c_str(),time);
+    return track.foldStart;
+}
+// Bind the sprint poses by bone name. A model without the fold clip keeps the
+// open glide in dives; nothing here can reject the ordinary wing binding.
+void bindSprintPoses(State& s,RE::NiControllerManager* manager,const WingProfile& profile){
+    for(auto& t:s.tracks){
+        const std::string_view name=t.node->name.c_str()?t.node->name.c_str():"";
+        t.smallFlap=sprint::smallFlapTrack(name);t.glide=sprint::glideTrack(name);t.brake=brake::wingTrack(name);
+        if(s.steeringJoints[0]>=0&&s.steeringJoints[3]>=0){
+            t.stuntJoint=stunt_wings::joint(name);
+            if(t.stuntJoint!=stunt_wings::jointCount)t.stuntBase=trackSample(s,t,2,stunt_wings::keys::basePhase);
+        }
+    }
+    if(profile.foldSequence.empty())return;
+    auto fold=manager->GetSequenceByName(profile.foldSequence);
+    if(!fold){SKSE::log::info("Sprint dive fold unavailable: adapter={} sequence='{}' not in the model; dives keep the open glide",profile.id,profile.foldSequence);return;}
+    const float duration=fold->endKeyTime-fold->beginKeyTime;
+    if(fold->arraySize<1||fold->arraySize>128||!fold->idTagArray.data()||!fold->interpArray.data()||!std::isfinite(duration)||duration<=0||duration>30){
+        diagnostic::report("binding.fold-layout-invalid","dives keep the open glide",s.root.get(),
+            fmt::format("adapter={} sequence={} begin={} end={}",profile.id,profile.foldSequence,fold->beginKeyTime,fold->endKeyTime),fold->arraySize,128);return;}
+    const auto table=REL::Relocation<std::uintptr_t>(RE::VTABLE_NiTransformInterpolator[0]).address();
+    unsigned bound=0;
+    for(auto& t:s.tracks){
+        for(unsigned j=0;j<fold->arraySize;++j){
+            if(fold->idTagArray[j].avObjectName!=t.node->name)continue;
+            auto interp=fold->interpArray[j].interpolator.get();
+            if(!interp||*reinterpret_cast<std::uintptr_t*>(interp)!=table)break;
+            RE::NiPointer<RE::NiObject> copy;interp->CreateDeepCopy(copy);
+            auto privateInterp=copy?static_cast<RE::NiInterpolator*>(copy.get()):nullptr;
+            if(!privateInterp||privateInterp==interp||*reinterpret_cast<std::uintptr_t*>(privateInterp)!=table)break;
+            t.foldSampler=RE::NiPointer<RE::NiInterpolator>(privateInterp);
+            Sample start{};auto& output=*reinterpret_cast<RE::NiQuatTransform*>(&start);
+            t.foldStart=privateInterp->Update1(fold->beginKeyTime,t.node.get(),output)?visual::validSample(start,t.reference,t.node.get()):t.reference;
+            ++bound;break;
+        }
+    }
+    s.foldBegin=fold->beginKeyTime;s.foldDuration=duration;
+    SKSE::log::debug("Sprint wing poses bound: adapter={} foldSequence='{}' foldTracks={}/{} duration={:.3f}",profile.id,profile.foldSequence,bound,s.tracks.size(),duration);
 }
 struct ControllerUpdate {
     // Verified1.6.1170 D98C60 consumes RDX->time, NOT XMM1 float.
@@ -146,26 +319,68 @@ struct ControllerUpdate {
                 for(unsigned i=0;i<3;++i){s->displayedPhase[i]=s->clocks[i].phase;s->displayedRate[i]=s->clocks[i].rate;}
             }
             if(!done&&s->displayed.original<0.999999f){
-                const std::array<float,4> weights{s->displayed.original,s->displayed.flap,s->displayed.fast,s->displayed.spread};
+                // Only the rendered mix changes. Playback queries, sound markers
+                // and paid wingbeats continue to observe the original weights.
+                const auto& steering=s->steering.pose();
+                const float flare=std::lerp(steering.spread,1.f,s->action.flare);
+                const std::array<float,4> nativeWeights{s->displayed.original,s->displayed.flap,s->displayed.fast,s->displayed.spread};
+                const std::array<float,4> wingWeights{s->displayed.original,s->displayed.flap*(1-flare),
+                    s->displayed.fast*(1-flare),s->displayed.spread+flare*(s->displayed.flap+s->displayed.fast)};
                 for(auto& t:s->tracks){
+                    const auto& weights=t.steeringSide?wingWeights:nativeWeights;
                     // Selective native updates can skip a channel. Never blend
                     // entry/exit against our own previous output in that case.
                     if(t.wrote&&t.node->local==t.output)t.node->local=t.before;
                     t.before=t.node->local;const auto base=readTransform(t.before);
                     std::array<Sample,4> poses{base,t.reference,t.reference,t.reference};
+                    const auto sampleAt=[&](unsigned i,float phase){return trackSample(*s,t,i,phase);};
+                    std::array<float,3> phases{};
                     for(unsigned i=0;i<3;++i){
-                        if(weights[i+1]==0)continue;Sample value{};
-                        const float time=s->begin[i]+s->clocks[i].phase*s->clocks[i].duration;
-                        auto& output=*reinterpret_cast<RE::NiQuatTransform*>(&value);
-                        if(t.samplers[i]->Update1(time,t.node.get(),output))poses[i+1]=visual::validSample(value,t.reference,t.node.get());
-                        else diagnostic::report("sample.update-failed","use reference pose",t.samplers[i].get(),t.node->name.c_str(),time);
+                        if(weights[i+1]==0)continue;
+                        // The power clip's render phase (brake handoff and rejoin) applies to every
+                        // wing bone, the hub included, so the wing stays one piece.
+                        phases[i]=i==0||(t.steeringSide&&i<2)?s->action.samplePhase(t.steeringSide,s->clocks[i].phase,i==0):s->clocks[i].phase;
+                        poses[i+1]=sampleAt(i,phases[i]);
                     }
-                    const auto q=flutter::scale(t.flutterCenter,{poses[3].qx,poses[3].qy,poses[3].qz,poses[3].w},previewFlutterAmplitude(s->previewing||s->previewHandoff,s->previewFlutter,s->amplitude));
+                    // The sprint glide keeps only part of the spread loop's flutter.
+                    const float sprintOwn=s->sprintOwn;
+                    const float flutterAmount=previewFlutterAmplitude(s->previewing||s->previewHandoff,s->previewFlutter,s->amplitude)
+                        *(1-sprintOwn*(1-s->sprintFlutter));
+                    const auto q=flutter::scale(t.flutterCenter,{poses[3].qx,poses[3].qy,poses[3].qz,poses[3].w},flutterAmount);
                     poses[3].w=q.w;poses[3].qx=q.x;poses[3].qy=q.y;poses[3].qz=q.z;
-                    const auto result=visual::combine(poses,weights);writeTransform(t.node->local,result);
+                    if(sprintOwn>0){
+                        // Small wingbeat (Blender idea 2) on the fast clip; sprint glide
+                        // (idea 3) on the spread clip, then the dive fold by angle.
+                        if(t.smallFlap&&weights[2]>0)poses[2]=sprint::withDelta(poses[2],sprint::smallFlapDelta(*t.smallFlap,phases[1]),sprintOwn);
+                        if(weights[3]>0){
+                            if(t.glide)poses[3]=sprint::withDelta(poses[3],t.glide->delta,sprintOwn);
+                            const float fold=s->sprintFold*sprintOwn;
+                            if(t.foldSampler&&fold>0)poses[3]=sprint::foldedPose(poses[3],foldSample(*s,t,sprint::foldClipProgress(fold)),fold);
+                        }
+                    }
+                    const float gain=s->action.amplitude(t.steeringSide,steering.amplitude);
+                    if(t.steeringSide&&std::abs(gain-1)>.0001f){
+                        for(unsigned i=0;i<2;++i)if(t.steerAmplitude[i]&&weights[i+1]>0)
+                            poses[i+1]=visual::strokeAmplitude(poses[i+1],t.strokeCenters[i],gain);
+                    }
+                    auto result=visual::combine(poses,weights);
+                    if(t.forearm){
+                        const legs::Quaternion baseRot{result.qx,result.qy,result.qz,result.w};
+                        const auto shaped=steering::twistJoint(baseRot,s->action,t.steeringSide,t.span);
+                        const auto rot=legs::blend(baseRot,shaped,1-s->displayed.original);
+                        result.w=rot.w;result.qx=rot.x;result.qy=rot.y;result.qz=rot.z;
+                    }
+                    writeTransform(t.node->local,result);
                     t.output=t.node->local;t.wrote=true;
                 }
                 angleOverlay(*s);
+                directionOverlay(*s,1.f-s->displayed.original);
+                airflowOverlay(*s,1.f-s->displayed.original);
+                brakeOverlay(*s,1.f-s->displayed.original);
+                // W release: let the brake start underneath the interrupted
+                // stunt. Otherwise its 0.18 s rotation blend finishes while
+                // the folded pivots and scale are still fading over 0.32 s.
+                stuntOverlay(*s,1.f-s->displayed.original);
                 if(logging::detailed()&&s->samples++<4)SKSE::log::debug("Runtime wing pose applied: tracks={} phase={:.4f} weights={:.3f}/{:.3f}/{:.3f} spreadPhase={:.4f} spreadRate={:.3f} spreadAmplitude={:.3f} jumpPreview={} (original assets unchanged)",
                     s->tracks.size(),s->clocks[0].phase,s->displayed.flap,s->displayed.fast,s->displayed.spread,s->clocks[2].phase,s->clocks[2].rate,previewFlutterAmplitude(s->previewing||s->previewHandoff,s->previewFlutter,s->amplitude),s->previewing);
             }else{
@@ -240,11 +455,11 @@ bool WingRuntime::install(float amplitude){
     if(hooksReady.load()){impl_->installed=true;return true;}
     REL::Relocation<std::uintptr_t> multi{RE::VTABLE_NiMultiTargetTransformController[0]};
     REL::Relocation<std::uintptr_t> gen{RE::VTABLE_BGSGamebryoSequenceGenerator[0]};
-    const auto m=*reinterpret_cast<std::uintptr_t*>(multi.address()+0x27*8);
-    const auto g=*reinterpret_cast<std::uintptr_t*>(gen.address()+5*8);
+    const auto m=runtime::checkedSlot(multi.address(),0x27,ControllerUpdate::thunk);
+    const auto g=runtime::checkedSlot(gen.address(),5,GeneratorUpdate::thunk);
     const auto clone=REL::RelocationID(68839,70191).address();
     const auto sampler=*reinterpret_cast<std::uintptr_t*>(REL::Relocation<std::uintptr_t>(RE::VTABLE_NiTransformInterpolator[0]).address()+0x25*8);
-    if(!verifyWingEntrypoints(m,g,clone,sampler)){
+    if(!m||!g||!verifyWingEntrypoints(m,g,clone,sampler)){
         SKSE::log::error("Runtime {} wing driver disabled: required engine functions are not callable",runtimeName());return false;
     }
     ControllerUpdate::original=multi.write_vfunc(0x27,ControllerUpdate::thunk);
@@ -354,9 +569,30 @@ WingPlayback WingRuntime::prepare(WingMatch match){
                         diagnostic::report("flutter.center-sample-failed","use current bone pose as center",node,name.c_str());sample=t.reference;}
                     t.flutterCenter={sample.qx,sample.qy,sample.qz,sample.w};
                 }
+                if(good&&match.profile->awuCompatibility&&match.owner==RE::PlayerCharacter::GetSingleton()){
+                    const std::string_view boneName=name.c_str()?name.c_str():"";
+                    if(boneName.starts_with("NPC L"))t.steeringSide=-1;
+                    else if(boneName.starts_with("NPC R")&&!boneName.starts_with("NPC Root"))t.steeringSide=1;
+                    t.flexJoint=airflow::joint(boneName);
+                    t.forearm=t.steeringSide&&boneName.ends_with("Forearm1");
+                    if(t.forearm){
+                        const auto child=root->GetObjectByName(t.steeringSide<0?"NPC LForearm2":"NPC RForearm2");
+                        if(child&&child->parent==node){
+                            const auto& v=child->local.translate;t.span={v.x,v.y,v.z};
+                        }else t.forearm=false;
+                    }
+                    constexpr std::array names{"NPC LUpArm1","NPC LUpArm2","NPC LHand","NPC RUpArm1","NPC RUpArm2","NPC RHand"};
+                    for(unsigned n=0;n<names.size();++n)if(name==names[n]){
+                        s->steeringJoints[n]=static_cast<int>(s->tracks.size());
+                        if(n%3!=2)for(unsigned k=0;k<2;++k)
+                            t.steerAmplitude[k]=centerOf(t.samplers[k].get(),t.strokeCenters[k]);
+                        break;
+                    }
+                }
                 if(good)s->tracks.push_back(std::move(t));
             }
             if(!good){SKSE::log::error("Runtime wing binding rejected: targets/sampler ownership validation failed");continue;}
+            bindSprintPoses(*s,manager,*match.profile);
             for(const auto& g:graph->graphs)if(g)s->characters.push_back(&g->characterInstance);
             if(s->characters.empty()){
                 diagnostic::report("binding.character-missing","skip wing model",root,match.profile->id);continue;}
@@ -366,9 +602,13 @@ WingPlayback WingRuntime::prepare(WingMatch match){
                 root->name.c_str(),clones.size(),s->tracks.size(),s->clocks[0].duration,s->clocks[1].duration,s->clocks[2].duration);
         }
         std::lock_guard lock(s->mutex);out.found=true;out.active=out.gliding=out.spreadActive=s->applied>0;
+        out.steerable=out.steerable||(s->steeringJoints[0]>=0&&s->steeringJoints[3]>=0);
         out.duration=s->clocks[0].duration;out.phase=s->displayedPhase[0];out.frequency=s->displayedRate[0];
         out.flapWeight=s->displayed.flap;out.glideWeight=s->displayed.fast;out.spreadWeight=s->displayed.spread;
         out.spreadPhase=s->displayedPhase[2];out.spreadFrequency=s->displayedRate[2];
+        // The flutter sound follows the visible flutter: the sprint glide share, fading out
+        // as the dive fold closes the wings (silent from half the fold clip).
+        out.spreadAudible=(1-s->sprintOwn*(1-s->sprintFlutter))*(1-std::min(1.f,s->sprintOwn*s->sprintFold/.5f));
         out.graphWeight=s->desired.flap;out.graphGlideWeight=s->desired.fast;out.graphSpreadWeight=s->desired.spread;
         out.glidePhase=s->displayedPhase[1];out.glideFrequency=s->displayedRate[1];out.otherWeight=s->displayed.original;
         out.activeSequence="runtime: power,fast,spread";
@@ -392,9 +632,12 @@ bool WingRuntime::blend(float flap,float ownership,float fast){
 bool WingRuntime::preview(float amount,float period,float amplitude){
     if(!std::isfinite(amount)||!std::isfinite(period)||!std::isfinite(amplitude)||period<=0)return false;
     for(auto& s:impl_->states){std::lock_guard lock(s->mutex);
+        s->steering={};s->action={};
+        s->airflowMotion.reset();
+        s->stuntPose=s->stuntCrest={};
         const float desiredAmplitude=std::clamp(amplitude,0.f,2.f);
         s->previewFlutter=s->previewing?desiredAmplitude+(s->previewFlutter-desiredAmplitude)*std::exp(-12*s->delta):desiredAmplitude;
-        s->previewing=true;s->previewHandoff=false;s->pitch=0;
+        s->previewing=true;s->previewHandoff=false;s->pitch=0;s->sprintOwn=s->sprintFold=0;s->brakeWeight=0;s->brakeTime=-1;
         const float weight=std::clamp(amount,0.f,1.f);
         s->desired={0,0,weight,1-weight};
         // Keep the authored loop moving gently; preserve its current phase so
@@ -414,7 +657,47 @@ void WingRuntime::powerRate(float rate){if(!std::isfinite(rate)||rate<0||rate>40
     for(auto& s:impl_->states){std::lock_guard lock(s->mutex);s->clocks[0].rate=rate;}}
 void WingRuntime::loopRate(float fast,float spread){for(auto& s:impl_->states){std::lock_guard lock(s->mutex);
     s->clocks[1].rate=s->originalRates[1]*glidePlaybackScale(s->displayed.fast,fast);s->clocks[2].rate=s->originalRates[2]*spread;}}
+void WingRuntime::sprintStyle(float ownership,float fold,float flutter){
+    const float own=std::isfinite(ownership)?std::clamp(ownership,0.f,1.f):0.f;
+    const float progress=std::isfinite(fold)?std::clamp(fold,0.f,1.f):0.f;
+    const float kept=std::isfinite(flutter)?std::clamp(flutter,0.f,1.f):1.f;
+    for(auto& s:impl_->states){std::lock_guard lock(s->mutex);s->sprintOwn=own;s->sprintFold=progress;s->sprintFlutter=kept;}
+}
+void WingRuntime::updateAirflow(float dt,float speedRatio,float turn,float load,float weight){
+    for(auto& s:impl_->states){
+        std::lock_guard lock(s->mutex);
+        // Only the player AWU binding resolves both shoulders and wrists.
+        const auto& joints=s->steeringJoints;
+        if(joints[0]<0||joints[2]<0||joints[3]<0||joints[5]<0)continue;
+        s->airflowMotion.update(dt,speedRatio,turn,load,weight);
+    }
+}
+void WingRuntime::setStuntWings(const stunt::Pose& pose){
+    const auto sample=stunt_wings::sample(pose);
+    const auto crest=stunt_wings::sample({stunt::Clip::loop,pose.crest,pose.crestWeight()});
+    for(auto& s:impl_->states){
+        std::lock_guard lock(s->mutex);
+        if(s->steeringJoints[0]>=0&&s->steeringJoints[3]>=0){
+            s->stuntPose=sample;s->stuntCrest=crest;
+        }
+    }
+}
+void WingRuntime::brakePose(float time,float weight,float retarget,float basePhase){
+    const float w=std::isfinite(weight)?std::clamp(weight,0.f,1.f):0.f;
+    const float t=std::isfinite(time)?time:-1.f;
+    const float r=std::isfinite(retarget)?std::clamp(retarget,0.f,1.f):0.f;
+    const float b=std::isfinite(basePhase)&&basePhase>=0?basePhase-std::floor(basePhase):-1.f;
+    for(auto& s:impl_->states){std::lock_guard lock(s->mutex);s->brakeTime=t;s->brakeWeight=t>=0?w:0.f;s->brakeRetarget=r;s->brakeBase=b;}
+}
 void WingRuntime::pitch(float degrees){for(auto& s:impl_->states){std::lock_guard lock(s->mutex);s->pitch=degrees;}}
+void WingRuntime::steer(const steering::Settings& settings,steering::Input input,float dt,float downEnd,const steering::ManeuverPose& action){
+    for(auto& s:impl_->states){
+        std::lock_guard lock(s->mutex);
+        if(s->steeringJoints[0]<0||s->steeringJoints[3]<0)continue;
+        s->action=action;
+        s->steering.update(settings,input,dt,s->displayed.flap,s->clocks[0].phase,downEnd,false,action.movement);
+    }
+}
 void WingRuntime::release(bool smooth){
     auto states=impl_->states;
     if(!smooth){std::lock_guard guard(registryMutex);for(const auto& [key,s]:controllers)

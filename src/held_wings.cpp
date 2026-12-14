@@ -2,6 +2,7 @@
 #include "held_wings.hpp"
 #include "held_wing_policy.hpp"
 #include "effect_owner.hpp"
+#include "runtime_callable.hpp"
 #include "runtime_support.hpp"
 #include "diagnostics.hpp"
 #include <RE/H/hkbContext.h>
@@ -79,7 +80,7 @@ void installHeldWingEvents(){
         diagnostic::report("held-wings.event-slot-unreadable","leave original wing events unchanged");return;
     }
     const auto destination=*reinterpret_cast<std::uintptr_t*>(site);
-    if(!runtimeExecutable(destination)||destination==reinterpret_cast<std::uintptr_t>(&WingEvents::thunk)){
+    if(!runtime::executableMemory(destination)||destination==reinterpret_cast<std::uintptr_t>(&WingEvents::thunk)){
         diagnostic::report("held-wings.event-target-invalid","leave original wing events unchanged");return;
     }
     // Chain to any existing callable hook, preserving the compatibility policy.

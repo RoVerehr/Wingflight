@@ -13,6 +13,8 @@ struct WingTiming {
     float normalFlapSeconds{1.0f};
     float toFlapSeconds{0.32f}, toGlideSeconds{0.40f};
     float glideEntryPhase{0.233333f};
+    // Only shorten the return arc. The power stroke keeps its full weight.
+    float movementUpSeconds() const {return .8f*upstrokeSeconds;}
 };
 struct WingMotionFrame {
     bool flapActive{}, glideActive{};
@@ -24,6 +26,8 @@ struct WingMotionFrame {
     // Optional visual-only end of a manual downswing, separate from lift.
     // Zero retains the existing scheduler (NPCs and other callers).
     float manualFinishPhase{};
+    float automaticReleaseRate{1};
+    bool raisedRest{}; // Ordinary player manual flight, not a hover/ground beat.
 };
 
 struct HoverTiming {
@@ -43,7 +47,7 @@ class WingMotion {
 public:
     enum class Stroke { waiting, opening, down, recovery };
     enum class Credit { visual,manual,automatic };
-    struct Charge {bool due{};Credit kind{Credit::visual};float cost{};std::uint64_t token{};};
+    struct Charge {bool due{};Credit kind{Credit::visual};float cost{};std::uint64_t token{};bool fromRaisedRest{};};
     void reset() { *this = {}; }
     void setHover(bool enabled) {
         if(enabled==hovering_)return;
@@ -56,7 +60,7 @@ public:
     // Keep the displayed beat continuous on touchdown, but retire its lift/cost.
     // Manual strokes remain physical, including ones accepted before touchdown.
     void groundIdle(){
-        for(auto& beat:credits_)if(beat.kind==Credit::automatic){beat.kind=Credit::visual;beat.cost=0;beat.paid=true;}
+        for(auto& beat:credits_)if(beat.kind==Credit::automatic){beat.kind=Credit::visual;beat.cost=0;beat.paid=true;beat.movement=false;}
         automaticLiftFraction_=0;automaticLiftStartsStroke_=false;
         if(charge_.kind==Credit::automatic)charge_={};
     }
@@ -76,6 +80,7 @@ public:
         wantFlap_=hasManual();
     }
     void pulse(bool physical=true,bool fastManual=false,float cost=0,bool finishCurrentDownstroke=false) {
+        if (!hasRoomForBeat()) return;
         urgency_=seenPulse_?std::clamp((0.85f-sincePulse_)/0.55f,0.0f,1.0f):0;
         fastManual_=fastManual&&physical;
         if((hovering_||fastManual_) && physical)urgency_=1;
@@ -104,17 +109,86 @@ public:
         pulse(true,false,cost,finish);
         return reuse;
     }
+    // Only the AWU climbing loop owns these visual credits. Leaving climb
+    // during recovery must not buy another downswing or a Space hold.
+    void sprintClimb(bool climb,bool styledSprint,float phase,float visible,float downEnd){
+        if(climb&&styledSprint){
+            if(!pending_){
+                pulse(false);
+                climbVisual_=true;
+                urgency_=0;
+            }
+            return;
+        }
+        if(!climbVisual_)return;
+        if(!styledSprint||hasManualStroke()||(!credits_.empty()&&credits_.front().kind!=Credit::visual)){
+            climbVisual_=false;
+            return;
+        }
+        // Finish the load-bearing part of a visible sweep. Never wait for
+        // an invisible stroke or a new pass over the top of the loop.
+        if(pending_&&stroke_==Stroke::down&&visible>=.5f&&phase>=.04f&&phase<downEnd)return;
+        if(pending_){credits_.pop_front();--pending_;}
+        climbVisual_=false;
+        stroke_=Stroke::recovery;
+        wantFlap_=pending_!=0;
+    }
+    // The brake animation takes over the sweep. Drop just the unpowered
+    // climb token before the hover scheduler asks whether a beat is pending.
+    bool beginSprintBrake(){
+        if(!climbVisual_)return false;
+        climbVisual_=false;
+        if(hasManualStroke())return false;
+        if(!credits_.empty()&&credits_.front().kind==Credit::visual){
+            credits_.pop_front();--pending_;
+            stroke_=Stroke::recovery;
+        }
+        return credits_.empty();
+    }
+    // Behind the brake pose, take the private clock forward to the top
+    // for the first authored push. Never bill a partial climbing stroke.
+    void alignBrakeLift(float phase,float seconds){
+        if(credits_.empty()||credits_.front().kind!=Credit::automatic||credits_.front().paid||
+           !std::isfinite(phase)||phase<0||phase>=1||!(seconds>0))return;
+        stroke_=Stroke::opening;
+        // A wrap since the last climb sample belongs to the old credit.
+        lastPhase_=phase;
+        openingSpan_=1-phase;
+        credits_.front().raiseLimit=seconds;
+    }
     bool wantsFlap() const { return wantFlap_; }
     float rate() const { return rate_; }
     bool hasManualStroke() const { return hasManual()||manualFinish_; }
+    // The front is the current stroke. Only one follow-up can wait behind it.
+    bool hasRoomForBeat() const { return credits_.size()<2; }
+    float flapBlendTarget(bool wantsFlap) const {
+        if (restTime_<=0) return wantsFlap?1.f:0.f;
+        // Blend toward spread to lower the resting wings. Keep the power clip
+        // parked near its raised end so the sway never starts another beat.
+        return .76f+.085f*std::cos(restTime_*(6.2831853f/2.4f));
+    }
     float groundIdleRateMultiplier(float speedPercent) const { return hasManualStroke()?1.f:speedPercent*.01f; }
+    bool visibleProgress() const { return visibleProgress_; }
+    bool movementStroke()const{return !credits_.empty()&&credits_.front().movement;}
+    float activeDownSeconds()const{return activeDownstrokeSeconds_;}
+    // Promote an existing automatic request in place. Never issue a second
+    // charge for that stroke, skip ahead in the clip or pre-empt Space.
+    void movementPulse(float cost){
+        if(!hovering_||descentGliding_||hasManualStroke())return;
+        if(credits_.empty())automaticPulse(cost);
+        if(credits_.empty()||credits_.front().kind!=Credit::automatic)return;
+        credits_.front().movement=true;
+    }
+    void cancelMovement(){for(auto& beat:credits_)if(beat.movement){beat.movement=false;beat.raiseLimit=0;}}
     float liftFraction() const { return liftFraction_; }
     bool liftStartsStroke() const { return liftStartsStroke_; }
     float automaticLiftFraction() const { return automaticLiftFraction_; }
     bool automaticLiftStartsStroke() const { return automaticLiftStartsStroke_; }
-    void automaticPulse(float cost=0) {
+    void automaticPulse(float cost=0,bool manualGroundHover=false,float raiseLimit=0) {
         if(!hovering_||descentGliding_||pending_)return;
-        credits_.push_back({Credit::automatic,cost,false,++nextToken_});pending_=1;urgency_=0;
+        credits_.push_back({Credit::automatic,cost,false,++nextToken_,manualGroundHover && restTime_>0});
+        credits_.front().raiseLimit=raiseLimit;
+        pending_=1;urgency_=0;
         if(!wantFlap_){entryTime_=0;stroke_=Stroke::waiting;lastPhase_=-1;}
         normalTime_=descentTime_=0;wantFlap_=true;
     }
@@ -138,8 +212,9 @@ public:
     void settleCharge(bool paid){
         if(!charge_.due)return;
         for(auto& beat:credits_)if(beat.token==charge_.token){beat.paid=true;
-            if(!paid){beat.kind=Credit::visual;beat.cost=0;}break;}
+            if(!paid){beat.kind=Credit::visual;beat.cost=0;beat.movement=false;}break;}
         if(!paid){
+            visibleProgress_=false;
             if(charge_.kind==Credit::automatic){automaticLiftFraction_=0;automaticLiftStartsStroke_=false;}
             else {liftFraction_=0;liftStartsStroke_=false;}
         }
@@ -154,6 +229,7 @@ public:
     }
     float raiseRatio(const WingTiming& t) const { return upstrokeSeconds(t)/t.upstrokeSeconds; }
     void update(float dt, const WingMotionFrame& frame, bool continuous, const WingTiming& t) {
+        visibleProgress_=false;
         liftFraction_=automaticLiftFraction_=0;liftStartsStroke_=automaticLiftStartsStroke_=false;charge_={};
         if (!std::isfinite(dt) || dt<=0) {
             if(!std::isfinite(dt)||dt<0)diagnostic::report("wing-motion.delta-invalid","skip stroke update",this,{},dt);
@@ -161,6 +237,7 @@ public:
         dt=std::min(dt,0.1f);
         sincePulse_=std::min(sincePulse_+dt,10.0f);
         setHover(continuous);
+        if (!frame.raisedRest || pending_) restTime_=0;
         if (!frame.flapActive) {
             manualFinish_=false;
             wasActive_=false; lastPhase_=-1; entryTime_=0;
@@ -173,6 +250,11 @@ public:
         if (!valid) {diagnostic::report("wing-motion.phase-invalid","skip active stroke update",this,{},frame.phase);return;}
         const float previousPhase=lastPhase_;
         const bool wrapped=lastPhase_>=0 && frame.phase+0.01f<lastPhase_;
+        // Recovery may use a small surplus, but a hidden or stationary clip
+        // must neither generate nor spend horizontal impulse.
+        visibleProgress_=previousPhase>=0 && (frame.phase>previousPhase||wrapped)
+            && std::isfinite(frame.visibleWeight) && frame.visibleWeight>=.5f
+            && std::isfinite(frame.actualRate) && frame.actualRate>0;
         lastPhase_=frame.phase;
         const bool finishEnabled=std::isfinite(frame.manualFinishPhase)
             &&frame.manualFinishPhase>t.downstrokeEnd&&frame.manualFinishPhase<1
@@ -188,7 +270,7 @@ public:
             && std::isfinite(frame.visibleWeight) && frame.visibleWeight>=0.5f) {
             const float fraction=(std::min(frame.phase,t.downstrokeEnd)-previousPhase)/t.downstrokeEnd;
             if(fraction>0&&!strokeLiftStarted_&&!credits_.front().paid)
-                charge_={true,credits_.front().kind,credits_.front().cost,credits_.front().token};
+                charge_={true,credits_.front().kind,credits_.front().cost,credits_.front().token,credits_.front().fromRaisedRest};
             if(credits_.front().kind==Credit::automatic){automaticLiftFraction_=fraction;automaticLiftStartsStroke_=fraction>0&&!strokeLiftStarted_;}
             else {liftFraction_=fraction;liftStartsStroke_=fraction>0&&!strokeLiftStarted_;}
             if(fraction>0)strokeLiftStarted_=true;
@@ -214,22 +296,43 @@ public:
         }
         if (stroke_==Stroke::opening && (priorStroke!=Stroke::opening||finishEnded)) {
             openingSpan_=std::max(0.01f,1.0f-frame.phase);
+            // Manual rest has already raised the wings. On touchdown cover only
+            // the remaining distance at the normal return speed, without seeking.
+            if (!credits_.empty() && credits_.front().fromRaisedRest)
+                openingSpan_=std::max(openingSpan_,1.f-t.downstrokeEnd);
         }
         // Latch each power stroke's timing. An extra press during its descent
         // queues the next beat without suddenly speeding up this one.
         if (stroke_==Stroke::down && priorStroke!=Stroke::down) {
-            activeDownstrokeSeconds_=downstrokeSeconds(t);strokeLiftStarted_=false;
+            activeDownstrokeSeconds_=downstrokeSeconds(t);
+            strokeLiftStarted_=false;
         }
         // Process a loop wrap BEFORE holding at the peak. Otherwise that wrap
         // is forgotten and the following downswing runs at the raising rate.
-        if (pending_ && frame.phase<0.04f && entryTime_<t.expandSeconds*raiseRatio(t)) { rate_=0.01f; return; }
+        // Let the rising blend expose the raised pose before the first
+        // visual climb beat. A Space credit always keeps its own timing.
+        const bool enteringClimb=climbVisual_&&pending_&&credits_.front().kind==Credit::visual&&
+            stroke_==Stroke::down&&frame.visibleWeight<.65f;
+        if (pending_ && frame.phase<0.04f && (enteringClimb||entryTime_<t.expandSeconds*raiseRatio(t))) { rate_=0.01f; return; }
         if (pending_) {
             wantFlap_=!descentGliding_||hasManual(); normalTime_=descentTime_=0;
             // Slower as the downstroke progresses: 1.41 -> 0.68 times its
             // average rate, followed by the existing gentle recovery.
             const float resistance=1.045f*(1.35f-0.70f*std::clamp(frame.phase/t.downstrokeEnd,0.0f,1.0f));
+            const float previousRate=rate_;
             rate_=stroke_==Stroke::opening ? frame.duration*((hovering_||fastManual_)?openingSpan_:1.0f)/upstrokeSeconds(t)
                 : frame.duration*t.downstrokeEnd/activeDownstrokeSeconds_*resistance;
+            if(movementStroke() && stroke_==Stroke::opening){
+                // Redirect the visible arc without snapping to maximum speed
+                // on the input frame. A nearly raised wing has less to travel.
+                const float target=frame.duration*(1-t.downstrokeEnd)/t.movementUpSeconds();
+                const float eased=target+(std::min(previousRate,target)-target)*std::exp(-18.f*dt);
+                rate_=std::max(rate_,eased);
+            }
+            if(stroke_==Stroke::opening && credits_.front().raiseLimit>0)
+                rate_=std::max(rate_,frame.duration*openingSpan_/credits_.front().raiseLimit);
+            if(credits_.front().kind==Credit::automatic)rate_*=frame.automaticReleaseRate;
+            if(movementStroke()||credits_.front().raiseLimit>0)rate_=std::min(40.f,rate_);
             if (stroke_==Stroke::opening) {
                 // Do not carry one frame of fast raising across the loop seam
                 // into the start of the deliberately slower power downswing.
@@ -257,12 +360,24 @@ public:
             if(descentGliding_)rate_=0; // fade to flutter; never start an unrequested loop
         }
         if(manualFinish_){wantFlap_=true;rate_=manualFinishRate_;}
+        else if(frame.raisedRest && !pending_) {
+            wantFlap_=true;
+            restTime_=std::fmod(restTime_,2.4f)+dt;
+            // Run forward from the displayed pose and ease to a stop just
+            // before the seam. Never wrap into a new unrequested downswing.
+            constexpr float raisedPhase=.97f;
+            const float remaining=std::max(0.f,raisedPhase-frame.phase);
+            const float raiseRate=frame.duration/t.upstrokeSeconds;
+            const float eased=raiseRate+(rate_-raiseRate)*std::exp(-10.f*dt);
+            rate_=frame.phase<=.025f?0.f:std::min(eased,frame.duration*remaining*4.f);
+        }
     }
 private:
-    struct Beat {Credit kind;float cost;bool paid;std::uint64_t token;};
+    struct Beat {Credit kind;float cost;bool paid;std::uint64_t token;bool fromRaisedRest{},movement{};float raiseLimit{};};
     bool hasManual()const{return std::any_of(credits_.begin(),credits_.end(),[](const auto& beat){return beat.kind==Credit::manual;});}
     Charge charge_;
     std::uint64_t nextToken_{};
+    bool visibleProgress_{};
     float liftFraction_{};
     float automaticLiftFraction_{};
     bool liftStartsStroke_{},automaticLiftStartsStroke_{},strokeLiftStarted_{};
@@ -273,8 +388,9 @@ private:
     float lastPhase_{-1}, entryTime_{}, normalTime_{}, descentTime_{}, rate_{0.01f};
     float sincePulse_{10},urgency_{};
     float openingSpan_{1},activeDownstrokeSeconds_{0.34f};
-    bool manualFinish_{};
+    bool manualFinish_{},climbVisual_{};
     float manualFinishRate_{};
+    float restTime_{};
 };
 
 inline bool canParkFlap(float graphWeight, float sequenceWeight, bool flapActive, bool glideActive) {

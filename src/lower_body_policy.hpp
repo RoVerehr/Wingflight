@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include "diagnostics.hpp"
@@ -79,6 +80,43 @@ inline float approach(float current,bool on,float dt,float seconds){
 }
 inline std::string canonical(std::string_view path){
     std::string out(path);for(auto& c:out){if(c=='\\')c='/';else if(c>='A'&&c<='Z')c=static_cast<char>(c-'A'+'a');}return out;
+}
+// Match the OAR package directory, independently of its display name or submod.
+inline bool authoredFlightLegs(std::string_view path){
+    const auto same=[](std::string_view component,std::string_view lowercase){
+        return std::equal(component.begin(),component.end(),lowercase.begin(),lowercase.end(),
+            [](char c,char expected){return (c>='A'&&c<='Z'?c-'A'+'a':c)==expected;});
+    };
+    bool atPackage=false;
+    for(auto end=path.find_first_of("/\\");end!=path.npos;end=path.find_first_of("/\\")){
+        const auto component=path.substr(0,end);
+        path.remove_prefix(end+1);
+        if(atPackage)return same(component,"wingflight flight poses")&&!path.empty();
+        atPackage=same(component,"openanimationreplacer");
+    }
+    return false;
+}
+struct OverlayExclusions {
+    bool wholeBody{},authoredLegs{};
+    float legWeight(float current,bool protect,bool apply,float dt,float seconds) const {
+        if(authoredLegs)return 0.f;
+        return protect?1.f:approach(current,apply,dt,seconds);
+    }
+};
+struct ObservedExclusion {
+    OverlayExclusions scope;
+    std::uint64_t seen;
+};
+template<class ClipMap>
+OverlayExclusions activeExclusions(ClipMap& clips,std::uint64_t now,unsigned maxAge){
+    OverlayExclusions active;
+    for(auto it=clips.begin();it!=clips.end();){
+        if(now-it->second.seen>maxAge){it=clips.erase(it);continue;}
+        active.wholeBody|=it->second.scope.wholeBody;
+        active.authoredLegs|=it->second.scope.authoredLegs;
+        ++it;
+    }
+    return active;
 }
 // Case and slash normalization happens once when a rule/clip is received.
 inline bool matches(std::string_view pattern,std::string_view path){

@@ -1,3 +1,63 @@
+WingFlight 1.0
+Changes since WingFlight 0.4.5.
+
+Flight visuals
+- In third-person flight, supported AWU wings flex at the wrists and tips as you accelerate, turn or pull up.
+- Faint trails follow the wingtips in a fast open glide. They grow stronger under load and fade when you start flapping or fold the wings.
+- Skimming water leaves spray and a spreading wake. Each wingtip and the body respond independently to the water below them.
+
+Fixes
+- Fixed a crash during game shutdown when Skyrim released the conditions used to mute sprint breathing in flight.
+
+Sprint flight and gliding
+- In third-person sprint flight with steerable AWU wings, tap Stunt (X by default) while turning the camera to roll in that direction. Rolls start from your current bank. Turn faster in the same direction to speed up mid-roll. Ease off or turn back to finish the roll more slowly. A steady gentle turn takes 2.02 seconds and a sustained sharp turn takes about 0.89 seconds. In Controls you can rebind Stunt or assign a gamepad button.
+- Rolling follows your normal steering. You can keep turning or carry a folded dive through a roll. Release Forward to brake from your current pose.
+- Gain speed, hold Jump to spread the wings, then pull the view up past about 50 degrees. Hold Jump through the loop. Low speed can stall the climb. Release Jump before passing vertical to break off. Release while inverted to roll upright and keep flying in the new direction. Turn the view toward the new heading to resume camera steering.
+- The camera stays under your control. You can lower the view once the loop begins. Pitch control fades back in as you exit.
+- Steer with the camera. Climb with large wingbeats, cruise with smaller strokes or pitch down past the configured dive angle to glide without power. The wings fold as the dive steepens, adding speed.
+- Pull up to trade speed for height. The wings spread as you level out. You coast until you slow to normal sprint speed, then powered flight resumes.
+- Hold Jump for 0.20 seconds to keep the wings spread at any angle. You can still dive and gain speed from gravity. There is no opening boost or folded-wing acceleration. Hold the nose up too long and you stall. Release Jump to return to automatic control.
+- Tap Jump in level flight or a dive for a boost on release. Wingbeat and dive bonuses stack. Large climbing strokes get no extra boost.
+- Hold Descend (Left Ctrl by default) for a steep folded dive without moving the camera. Release to follow the current view or keep Jump held to resume the spread-wing glide.
+- These sprint controls apply to wings that flap. Fairy and Chaurus wings keep their continuous flight controls.
+- A visible downstroke can finish smoothly as you leave a climb. The wings can open into a glide without waiting for an extra small stroke.
+- Start braking from the current wing position. Each stroke slows you down, even in a climb or dive. Adjust the timing of the braking pose with Body delay in Wing Steering > Braking. The body leans back and settles into hover. In Free Flight, automatic lift can join the first braking stroke after a climb.
+- Bank gradually through gentle forward turns. Tighter turns reach the existing BankDegrees limit. BankBlendSeconds still controls how quickly you roll into a turn.
+
+Ordinary flight
+- In Manual Flight, the wings rest in a raised pose between power strokes. You sink at the configured Descent speed. Tap Jump during a stroke to queue one follow-up.
+- Try Wingbeat propulsion (experimental) under Flight > Motion for AWU dragon and feather wings. Each downstroke adds momentum. This option is off by default and leaves sprint flight unchanged.
+- With propulsion enabled in Free Flight, starts and turns redirect the stroke and shorten the return. Lift adjusts to hold altitude. Descending uses shallower strokes at a regular cadence. Each beat still uses the configured amount of stamina.
+- With Natural Flight Poses, Control flight facing and propulsion enabled, unarmed Free Flight poses follow your speed. Arms and legs sway slightly as you accelerate and slow down.
+- Takeoff uses the normal wing stroke. Jump and flight lift are unchanged.
+
+Poses and steering
+- With True Directional Movement in third person, strafe or fly backward while facing ahead. Release movement to orbit your hovering character. Turn off Control flight facing to restore the previous behavior.
+- Blend directional poses through quick reversals. With directional poses and facing control enabled, diagonal and analog movement blend neighboring poses by travel angle. Strafing no longer adds a full turn bank.
+- AWU dragon and feather wings vary their strokes on the inside and outside of a turn or strafe.
+- Include male and female Natural Flight Poses for hovering, moving in four directions, sprinting and braking. Replace individual HKX files to customize the poses. WingFlight includes its own fallback clips for hover, forward flight and sprint.
+- Keep the leg poses of animations selected from the Wingflight Flight Poses OAR folder. Banking, dive pitch and sprint lean still follow your settings. Read unnamed tracks through the humanoid skeleton binding.
+- Smooth transitions into sprint flight and back to hover with weapons sheathed. Remove first-person running sway while keeping sprint speed, stamina use and readied spell poses.
+
+Settings and installation
+- The Flight panel groups Motion, Wingbeats, Sprint and Ground settings. Wing Steering has Direction and Braking tabs. Switch tabs without losing edits. Hover for descriptions and defaults, Ctrl-click a slider to type a value and use Apply and Save at the top.
+- Adjust automatic wingbeat impulse, wingbeat costs and stamina drain in Flight. UpstrokeSeconds, DownstrokeSeconds and RecoveryRate remain available in Settings.ini.
+- Bind Cycle Mode, Exit Flight or Descend to a mouse button. The same button can descend in flight and sneak on the ground. Mode notifications appear only when you switch modes.
+- Rename Fold Wings While Sneaking to Disable AWU Sneaking Wing Animation. The default, behavior and FoldWingsWhileSneaking key are unchanged.
+- Remove the experimental Takeoff tab and its three settings. Existing values for retained settings carry over.
+- Choose WingFlight or FAR for both male and female characters. FAR uses the hover, forward flight and sprint animations from Flying Animations - Resource. Both choices keep WingFlight's side, backward and braking poses. FAR combat and casting remain optional. Install Flying Animations - Resource separately if you choose either FAR option.
+- Select Simplified Chinese in Controls. English is the default. Sidebar entries update after restarting the game. A compatible Simplified Chinese font is required.
+- Updated the default braking threshold and timing, gravity, descent speed, wingbeat impulses and stamina costs, dive angle and maximum fold. Existing player settings are preserved.
+- The installer preselects the optional Dynamic Sprint 2.5 patch when it detects Dynamic Sprint.esp. The patch keeps spell sprint animations from overriding your readied stance in flight. When upgrading in MO2, choose Replace to apply your installer choices.
+
+Compatibility and fixes
+- When you grab a wall with FreeClimb, WingFlight hands over movement and rests the wings. Release the wall to fall normally, then press Jump again to take off. This also works with True Directional Movement's yaw control.
+- Preserve existing third-party callbacks for jump wing animations and lower-body updates. This fixes Control Jump Wing Animations with Animation Injector.
+- Restore first-person spell sprint poses and allow flight to resume when animation resources finish loading shortly after a save.
+- Respond to pitch reversals after a blocked climb or descent. Prevent repeated braking at very low settle impulses.
+- Wait for a free wingbeat slot before granting the sprint entry boost. Keep Full fold angle within camera range and at least one degree steeper than Dive angle.
+- Reuse vacant follower formation positions. Reduce repeated animation path lookups and release obsolete custom wing registrations.
+
 WingFlight 0.4.5
 Changes since the public 0.4.2 release.
 

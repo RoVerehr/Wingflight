@@ -1,17 +1,19 @@
 #include "lower_body.hpp"
+#include "callback_slot.hpp"
 #include "wing_appearance.hpp"
 #include "actor_state.hpp"
 #include "logging.hpp"
 #include "lower_body_policy.hpp"
 #include "armed_bank.hpp"
 #include "flight_pitch.hpp"
+#include "stunt_body.hpp"
 #include "config.hpp"
 #include "OpenAnimationReplacerAPI-Animations.h"
 #include "runtime_support.hpp"
 #include "runtime_callable.hpp"
 #include "body_callsite.hpp"
 #include "vampire_runtime.hpp"
-#include "leg_pose_animation.hpp"
+#include "leg_pose_resources.hpp"
 #include "flight_pose_policy.hpp"
 #include "weapon_leg_handoff.hpp"
 #include "actor_flight.hpp"
@@ -28,7 +30,8 @@
 namespace wingflight {
 namespace {
 constexpr auto bones=legs::poseBoneNames;
-std::array<legs::LegPoseAnimation,3> legAnimations;
+using LegReferences=std::array<legs::LegPoseAnimation,3>;
+std::array<LegReferences,2> legAnimations;
 legs::LegPoseBlend legPoseBlend;
 pose::TransitionTiming legPoseTiming;
 std::array<float,3> legPoseWeights{1,0,0};
@@ -41,6 +44,8 @@ std::atomic_uint64_t frame{};
 std::atomic<float> frameDelta{0.016f};
 std::atomic<float> bankTurn{};
 std::atomic<float> pathPitch{};
+std::atomic<stunt::Pose> stuntBody{};
+stunt::body::Handoff stuntHandoff;
 std::atomic<float> motionX{},motionY{},motionZ{},motionGravity{4};
 legs::LegRelaxation relaxation;
 legs::LegRelaxationBlend relaxationBlend;
@@ -65,10 +70,10 @@ bool leanHandoff{},previousArmed{},previousFast{},comSeen{};
 float previousPitch{};
 OAR_API::Animations::IAnimationsInterface* oar{};
 std::vector<std::string> rules;
-struct Clip { std::string identity; bool excepted{}; std::uint64_t seen{}; };
+using ClipMap=std::unordered_map<const RE::hkbClipGenerator*,legs::ObservedExclusion>;
 std::mutex clipMutex;
 std::mutex poseMutex;
-std::unordered_map<const RE::hkbClipGenerator*,Clip> clips; // identity only; never dereference retained pointers
+ClipMap clips; // identity only; never dereference retained pointers
 std::unordered_set<std::string> logged;
 RE::NiPointer<RE::NiAVObject> root;
 struct Bone { RE::NiPointer<RE::NiAVObject> node; legs::Quaternion source{},output{},visible{},handoffSeed{}; bool wrote{},visibleSeen{}; };
@@ -83,7 +88,7 @@ struct ActorLegs {
     legs::LegRelaxationBlend tuning;
     legs::LegAcceleration acceleration;
     std::array<legs::DampedLegSwing,2> swing;
-    std::unordered_map<const RE::hkbClipGenerator*,Clip> clips;
+    ClipMap clips;
     std::uint64_t tick{},applied{~0ULL};
     legs::LegMotionInput motion;
     float dt{},clock{},weight{},relaxed{},secondary{1},lean{};
@@ -121,37 +126,27 @@ bool safe(RE::PlayerCharacter* p){
     return p&&p->Is3DLoaded()&&!p->IsDead()&&!knockedDown(p)&&!p->IsInKillMove()
         &&p->AsActorState()->GetKnockState()==RE::KNOCK_STATE_ENUM::kNormal;
 }
-bool excepted(){
-    const auto now=frame.load();bool result=false;
+legs::OverlayExclusions playerExclusions(){
     std::lock_guard lock(clipMutex);
-    for(auto i=clips.begin();i!=clips.end();){
-        if(now-i->second.seen>3)i=clips.erase(i);
-        else {result|=i->second.excepted;++i;}
-    }
-    return result;
+    return legs::activeExclusions(clips,frame.load(),3);
+}
+const LegReferences& legReferences(const RE::Actor* actor){
+    const auto base=actor->GetActorBase();
+    return legAnimations[base&&base->IsFemale()];
 }
 bool loadPose(){
-    const auto resourceRoot=std::filesystem::path("Data/meshes/actors/character");
-    const auto paths=pose::resolveDefaults([&](std::string_view relative){
-        std::error_code error;return std::filesystem::is_regular_file(resourceRoot/relative,error);
-    });
-    for(unsigned mode=0;mode<3;++mode){
-        try{
-            if(paths[mode].empty())throw std::runtime_error("local pose and FAR resource are missing");
-            const auto file=resourceRoot/paths[mode];
-            const auto size=std::filesystem::file_size(file);
-            if(size>8*1024*1024)throw std::runtime_error("animation exceeds 8 MiB limit");
-            std::ifstream input(file,std::ios::binary);
-            if(!input)throw std::runtime_error("cannot open animation");
-            const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),{});
-            if(input.bad())throw std::runtime_error("cannot finish reading animation");
-            legAnimations[mode]=legs::LegPoseAnimation::read(bytes);
-            SKSE::log::info("Lower-body animation reference: mode={} path={} duration={:.3f}s tracks=8; named leg rotations sampled throughout loop",mode+1,paths[mode],legAnimations[mode].duration);
-        }catch(const std::exception& error){
-            SKSE::log::error("Lower-body animation overlay disabled: mode={} path={} reason={}; upper-body flight and native animation remain available",mode+1,paths[mode],error.what());return false;
-        }
+    bool anyLoaded=false;
+    for(const bool female:{false,true}){
+        auto& references=legAnimations[female];
+        const auto sex=female?"female":"male";
+        const bool loaded=legs::loadLegReferences("Data",references,female,[&](unsigned mode,std::string_view path,const char* error){
+            if(error)SKSE::log::warn("Lower-body reference skipped: sex={} mode={} path={} reason={}",sex,mode+1,path,error);
+            else SKSE::log::info("Lower-body animation reference: sex={} mode={} path={} duration={:.3f}s tracks=8",sex,mode+1,path,references[mode].duration);
+        });
+        if(!loaded)SKSE::log::warn("Lower-body animation reference unavailable: sex={}",sex);
+        anyLoaded|=loaded;
     }
-    return true;
+    return anyLoaded;
 }
 void loadRules(){
     std::ifstream file("Data/SKSE/Plugins/Wingflight/LowerBodyExceptions.txt");std::string line;unsigned lineNumber{};
@@ -165,7 +160,7 @@ void loadRules(){
 }
 void apply(RE::NiAVObject* object,RE::NiUpdateData* data){
     std::lock_guard poseLock(poseMutex);
-    if(!wanted&&weight<=0&&leanWeight<=0&&alignWeight<=0&&std::abs(bankAngle)<0.0001f&&std::abs(pitchAngle)<0.0001f)return;
+    if(!wanted&&!center.wrote&&weight<=0&&leanWeight<=0&&alignWeight<=0&&std::abs(bankAngle)<0.0001f&&std::abs(pitchAngle)<0.0001f)return;
     const auto player=RE::PlayerCharacter::GetSingleton();
     if(usesVampireLordBehavior(player)){
         weight=leanWeight=alignWeight=bankAngle=pitchAngle=0;root.reset();cached={};center={};aligned={};return;
@@ -175,6 +170,7 @@ void apply(RE::NiAVObject* object,RE::NiUpdateData* data){
     }
     if(!object||object!=player->Get3D(false))return;
     if(root.get()!=object){
+        stuntHandoff={};
         root.reset(object);cached={};center={};aligned={};weight=leanWeight=alignWeight=bankAngle=pitchAngle=0;bankMotion.reset();pitchMotion.reset();resetLegMotion();leanHandoff=false;comSeen=false;
         previousArmed=previousFast=false;
         if(legEnabled)for(std::size_t i=0;i<bones.size();++i)cached[i].node.reset(object->GetObjectByName(bones[i]));
@@ -183,8 +179,8 @@ void apply(RE::NiAVObject* object,RE::NiUpdateData* data){
                 diagnostic::report("body.leg-bone-missing","skip leg overlay for model",object,bones[i]);
             SKSE::log::warn("Lower-body overlay: incomplete humanoid leg skeleton, skipping this model");
         }
-        if(leanEnabled||bankEnabled||pitchEnabled){center.node.reset(object->GetObjectByName("NPC COM [COM ]"));
-            if(!center.node)SKSE::log::warn("Armed sprint lean: COM bone missing, skipping lean for this model");}
+        center.node.reset(object->GetObjectByName("NPC COM [COM ]"));
+        if(!center.node)SKSE::log::warn("Flight overlays: COM bone missing, skipping torso rotation for this model");
         if(autoAlignEnabled)for(std::size_t i=0;i<aligned.size();++i){
             aligned[i].node.reset(object->GetObjectByName(alignBoneNames[i]));
             // This correction owns animation bones below the actor's scene root.
@@ -193,9 +189,13 @@ void apply(RE::NiAVObject* object,RE::NiUpdateData* data){
                 diagnostic::report("body.alignment-is-scene-root","skip this alignment bone",object,alignBoneNames[i]);aligned[i].node.reset();}
         }
     }
-    const bool legsReady=legEnabled&&std::all_of(cached.begin(),cached.end(),[](const Bone& b){return b.node.get()!=nullptr;});
+    const auto& references=legReferences(player);
+    const bool legsReady=legEnabled&&references.front().duration>0
+        &&std::all_of(cached.begin(),cached.end(),[](const Bone& b){return b.node.get()!=nullptr;});
     const auto now=frame.load();if(lastFrame==now)return;lastFrame=now;
-    const bool on=wanted.load()&&!excepted();
+    const auto exclusions=playerExclusions();
+    const bool on=wanted.load()&&!exclusions.wholeBody;
+    const bool flightLegs=on&&legsReady&&!exclusions.authoredLegs;
     const auto ui=RE::UI::GetSingleton();
     const float dt=ui&&ui->GameIsPaused()?0.0f:frameDelta.load();
     relaxation=relaxationBlend.update(dt);
@@ -213,15 +213,15 @@ void apply(RE::NiAVObject* object,RE::NiUpdateData* data){
     // At least the existing 0.75s pose interrupt blend must finish before release.
     const float recoverySeconds=std::max({0.75f,legPoseTiming.movement,blendIn,blendOut,
         fast?std::max(legPoseTiming.sprintIn,legPoseTiming.sprintOut):0.0f});
-    const auto handoff=weaponLegHandoff.update(weaponPhase,on&&legsReady,dt,blendIn,recoverySeconds);
+    const auto handoff=weaponLegHandoff.update(weaponPhase,flightLegs,dt,blendIn,recoverySeconds);
     if(handoff.capture&&logging::detailed())
         SKSE::log::debug("Flight leg weapon handoff: state={} armed={} retainFlightLegs=true recovery={:.3f}s; native thigh motion resumes after handoff",static_cast<unsigned>(weaponState),armed,recoverySeconds);
     legs::LegPose target{};
-    if(legEnabled){
+    if(legsReady){
         if(on&&(armed||handoff.protect))legClock+=dt;
         legPoseWeights=legPoseBlend.update(legs::legPoseMode(fast,motionX.load(),motionY.load()),dt,legPoseTiming);
         std::array<legs::LegPose,3> sampled;
-        for(unsigned mode=0;mode<3;++mode)sampled[mode]=legAnimations[mode].sample(legClock);
+        for(unsigned mode=0;mode<3;++mode)sampled[mode]=references[mode].sample(legClock);
         target=legs::mixLegPoses(sampled,legPoseWeights);
     }
     pitchAngle=pitchMotion.update(dt,pathPitch.load(),pitchEnabled&&on&&fast,pitchSeconds);
@@ -234,10 +234,9 @@ void apply(RE::NiAVObject* object,RE::NiUpdateData* data){
     const float alignSeconds=alignOn?leanIn:(attacking||blocking?0.12f:leanOut);
     alignWeight=legs::approach(alignWeight,alignOn,dt,alignSeconds);
     const float alignEased=alignWeight*alignWeight*(3-2*alignWeight);
-    if(handoff.protect)weight=1; // continuous coverage at both weapon-state edges
-    else weight=legs::approach(weight,on&&legsReady&&armed,dt,on&&armed?blendIn:blendOut);
+    weight=exclusions.legWeight(weight,handoff.protect,flightLegs&&armed,dt,on&&armed?blendIn:blendOut);
     const float eased=weight*weight*(3-2*weight);
-    const bool relaxing=on&&legsReady&&armed&&!handoff.protect&&relaxation.enabled;
+    const bool relaxing=flightLegs&&armed&&!handoff.protect&&relaxation.enabled;
     relaxationWeight=legs::approach(relaxationWeight,relaxing,dt,relaxing?blendIn:blendOut);
     const float relaxed=handoff.protect?0.0f:relaxationWeight*relaxationWeight*(3-2*relaxationWeight);
     for(auto& b:aligned)if(b.node){
@@ -264,11 +263,14 @@ void apply(RE::NiAVObject* object,RE::NiUpdateData* data){
         }
         leanWeight=legs::approach(leanWeight,leanOn||leanHandoff,dt,leanOn?leanIn:leanOut);
         const float leanEased=leanWeight*leanWeight*(3-2*leanWeight);
-        if(leanEased>0||alignEased>0||std::abs(bankAngle)>0.0001f||std::abs(pitchAngle)>0.0001f){
+        const auto stuntPose=on?stuntBodySnapshot():stunt::Pose{};
+        if(stuntPose.weight<=0)stuntHandoff={};
+        const bool rotate=std::abs(bankAngle)>0.0001f||std::abs(pitchAngle)>0.0001f||stuntPose.weight>0;
+        if(leanEased>0||alignEased>0||rotate){
             center.source=source;const auto pitched=legs::towardForwardPitch(source,leanDegrees,leanEased);
             center.output=legs::blend(pitched,legs::forwardPitchRotation(legs::forwardPitch(pitched)),alignEased);center.wrote=true;
             previousPitch=legs::forwardPitch(center.output);
-            if(std::abs(bankAngle)>0.0001f||std::abs(pitchAngle)>0.0001f) {
+            if(rotate) {
                 // Roll about the ACTOR's forward axis, expressed in COM-parent
                 // coordinates. Use current local transforms after auto-alignment:
                 // stale world matrices or a sideways bow Root would pick a wrong axis.
@@ -276,6 +278,7 @@ void apply(RE::NiAVObject* object,RE::NiUpdateData* data){
                 auto ancestor=center.node->parent;unsigned depth=0;
                 while(ancestor && ancestor!=object && depth++<64){basis=ancestor->local.rotate*basis;ancestor=ancestor->parent;}
                 if(ancestor==object){
+                    const auto base=center.output;
                     if(std::abs(bankAngle)>0.0001f){
                         const auto axis=basis.Transpose()*RE::NiPoint3(0,1,0);
                         center.output=legs::bankAroundAxis(center.output,bankAngle,axis.x,axis.y,axis.z);
@@ -284,6 +287,8 @@ void apply(RE::NiAVObject* object,RE::NiUpdateData* data){
                         const auto axis=basis.Transpose()*RE::NiPoint3(1,0,0);
                         center.output=legs::pitchAroundAxis(center.output,pitchAngle,axis.x,axis.y,axis.z);
                     }
+                    if(stuntPose.weight>0)
+                        center.output=stunt::body::orient(base,center.output,readRotation(basis),stuntPose,stuntHandoff,bankAngle);
                 }
             }
             writeRotation(center.node->local.rotate,center.output);
@@ -422,8 +427,8 @@ template<unsigned Slot,bool Flattened>struct ActorBonePass {
     static inline REL::Relocation<decltype(thunk)> original;
     static bool install(){
         REL::Relocation<std::uintptr_t> table{Flattened?RE::VTABLE_BSFlattenedBoneTree[0]:RE::VTABLE_BSFadeNode[0]};
-        const auto previous=*reinterpret_cast<std::uintptr_t*>(table.address()+Slot*8);
-        if(!runtime::executableMemory(previous)){SKSE::log::error("NPC bone callback unavailable: flattened={} slot={:X} target={:X}",Flattened,Slot,previous);return false;}
+        const auto previous=runtime::checkedSlot(table.address(),Slot,thunk);
+        if(!previous){SKSE::log::error("NPC bone callback unavailable: flattened={} slot={:X} target={:X}",Flattened,Slot,previous);return false;}
         original=table.write_vfunc(Slot,thunk);
         SKSE::log::info("NPC selective bone callback installed: flattened={} slot={:X} chainedTarget={:X}",Flattened,Slot,previous);return true;
     }
@@ -446,9 +451,11 @@ void applyActorLegs(RE::NiAVObject* object,RE::NiUpdateData*){
     if(!s.active||!actor||!actor->Is3DLoaded()||actor->Get3D(false)!=object||actor->IsDead()||knockedDown(actor)||actor->IsInKillMove())return;
     if(s.applied==s.tick){for(auto& b:s.bones)if(b.node&&b.wrote)writeRotation(b.node->local.rotate,b.output);if(s.center.node&&s.center.wrote)writeRotation(s.center.node->local.rotate,s.center.output);return;}
     s.applied=s.tick;const float dt=s.dt;
-    bool excluded=false;const auto serial=s.tick>>32;
-    for(auto i=s.clips.begin();i!=s.clips.end();)if(serial>i->second.seen+2)i=s.clips.erase(i);else{excluded|=i->second.excepted;++i;}
-    const bool on=legEnabled&&s.complete&&!excluded;
+    const auto exclusions=legs::activeExclusions(s.clips,s.tick>>32,2);
+    const auto& references=legReferences(actor.get());
+    const bool referencesReady=references.front().duration>0;
+    const bool on=legEnabled&&referencesReady&&s.complete&&!exclusions.wholeBody;
+    const bool flightLegs=on&&!exclusions.authoredLegs;
     const auto tune=s.tuning.update(dt);const bool armed=actor->AsActorState()->IsWeaponDrawn();
     auto phase=legs::WeaponPosePhase::sheathed;
     switch(actor->AsActorState()->GetWeaponState()){
@@ -456,20 +463,24 @@ void applyActorLegs(RE::NiAVObject* object,RE::NiUpdateData*){
     case RE::WEAPON_STATE::kDrawn:phase=legs::WeaponPosePhase::drawn;break;
     case RE::WEAPON_STATE::kWantToSheathe:case RE::WEAPON_STATE::kSheathing:phase=legs::WeaponPosePhase::sheathing;break;
     default:break;}
-    const auto handoff=s.handoff.update(phase,on,dt,blendIn,std::max({.75f,legPoseTiming.movement,legPoseTiming.sprintIn,legPoseTiming.sprintOut,blendOut}));
-    s.weight=handoff.protect?1.f:legs::approach(s.weight,on,dt,on?blendIn:blendOut);
-    s.relaxed=legs::approach(s.relaxed,on&&armed&&tune.enabled&&!handoff.protect,dt,on&&armed?blendIn:blendOut);
+    const auto handoff=s.handoff.update(phase,flightLegs,dt,blendIn,std::max({.75f,legPoseTiming.movement,legPoseTiming.sprintIn,legPoseTiming.sprintOut,blendOut}));
+    s.weight=exclusions.legWeight(s.weight,handoff.protect,flightLegs,dt,on?blendIn:blendOut);
+    s.relaxed=legs::approach(s.relaxed,flightLegs&&armed&&tune.enabled&&!handoff.protect,dt,flightLegs&&armed?blendIn:blendOut);
     s.secondary=legs::approach(s.secondary,tune.secondaryMotion,dt,.25f);
-    const float overlayWeight=s.weight*s.weight*(3-2*s.weight),relaxed=s.relaxed*s.relaxed*(3-2*s.relaxed);
-    s.clock+=dt;const auto weights=s.poses.update(pose::modeIndex(s.mode),dt,legPoseTiming);
-    std::array<legs::LegPose,3> sampled;for(unsigned i=0;i<3;++i)sampled[i]=legAnimations[i].sample(s.clock);
-    const auto target=legs::mixLegPoses(sampled,weights);
+    const float overlayWeight=referencesReady?s.weight*s.weight*(3-2*s.weight):0.0f;
+    const float relaxed=s.relaxed*s.relaxed*(3-2*s.relaxed);
+    legs::LegPose target{};
+    if(referencesReady){
+        s.clock+=dt;const auto weights=s.poses.update(pose::modeIndex(s.mode),dt,legPoseTiming);
+        std::array<legs::LegPose,3> sampled;for(unsigned i=0;i<3;++i)sampled[i]=references[i].sample(s.clock);
+        target=legs::mixLegPoses(sampled,weights);
+    }
     if(s.center.node){auto& b=s.center;auto native=readRotation(b.node->local.rotate);if(b.wrote&&std::abs(legs::dot(native,b.output))>.999999f)native=b.source;
         s.lean=legs::approach(s.lean,on&&armed&&s.mode==3&&leanEnabled,dt,s.mode==3?leanIn:leanOut);
         b.source=native;b.output=legs::towardForwardPitch(native,leanDegrees,s.lean*s.lean*(3-2*s.lean));b.wrote=s.lean>0;
         writeRotation(b.node->local.rotate,b.wrote?b.output:native);
     }
-    const auto acceleration=s.acceleration.update(dt,s.motion.velocity,on&&armed);
+    const auto acceleration=s.acceleration.update(dt,s.motion.velocity,flightLegs&&armed);
     const float yaw=actor->GetAngleZ(),sine=std::sin(yaw),cosine=std::cos(yaw);
     const RE::NiPoint3 force(acceleration.x*cosine-acceleration.y*sine,acceleration.x*sine+acceleration.y*cosine,acceleration.z);
     const RE::NiPoint3 gravity(0,0,-s.motion.gravity);const legs::Quaternion rotation{0,0,std::sin(-yaw*.5f),std::cos(-yaw*.5f)};
@@ -483,7 +494,7 @@ void applyActorLegs(RE::NiAVObject* object,RE::NiUpdateData*){
             if(parentBasis(b.node.get(),object,basis)){const auto a=basis.Transpose()*force,g=basis.Transpose()*gravity;const auto offset=s.bones[i+1].node->local.translate;
                 drive=legs::kneeDrive(targetBone,{offset.x,offset.y,offset.z},{a.x,a.y,a.z},{g.x,g.y,g.z});parent=legs::multiply(rotation,readRotation(basis));}
             auto spring=tune;spring.secondaryMotion=s.secondary>0;
-            const float angle=s.swing[side].update(dt,parent,drive,on&&armed&&tune.secondaryMotion,spring);
+            const float angle=s.swing[side].update(dt,parent,drive,flightLegs&&armed&&tune.secondaryMotion,spring);
             targetBone=legs::kneeSwing(targetBone,angle*relaxed*s.secondary);
         }else if(joint==2)targetBone=legs::kneeSwing(targetBone,-.25f*s.swing[side].angle()*relaxed*s.secondary);
         if(handoff.protect){targetBone=legs::blend(b.handoffSeed,targetBone,handoff.poseBlend);blend=1;}
@@ -511,7 +522,7 @@ void installLowerBody(const Configuration& config){
     bankEnabled=config.bodyTiming.banking;armedBankEnabled=config.armedBanking;
     bankDegrees=config.bankDegrees;bankSeconds=config.bankBlendSeconds;
     leanDegrees=config.armedSprintLeanDegrees;leanIn=config.armedSprintLeanIn;leanOut=config.armedSprintLeanOut;
-    if(!legEnabled&&!leanEnabled&&!bankEnabled&&!pitchEnabled)SKSE::log::info("Human skeleton overlays disabled by INI; native Vampire Lord scene callback remains available");
+    if(!legEnabled&&!leanEnabled&&!bankEnabled&&!pitchEnabled)SKSE::log::info("Ordinary human flight overlays disabled by INI; stunt and Vampire Lord callbacks remain available");
     blendIn=config.lowerBodyBlendIn;blendOut=config.lowerBodyBlendOut;
     if(legEnabled&&!loadPose())legEnabled=false;
     loadRules();
@@ -522,7 +533,7 @@ void installLowerBody(const Configuration& config){
         module!=nullptr,request!=nullptr,rules.size());return;}
     if(!runtime::bodyCallsite(runtimeBackend())) {
         const auto sceneUpdate=REL::RelocationID(68900,70251).address();
-        if(!runtimeExecutable(sceneUpdate)) {SKSE::log::error("Body overlay disabled: NiAVObject::Update is not native executable code; address={:X} runtime={}",sceneUpdate,runtimeName());return;}
+        if(!runtime::executableMemory(sceneUpdate)) {SKSE::log::error("Body overlay disabled: NiAVObject::Update is not callable; address={:X} runtime={}",sceneUpdate,runtimeName());return;}
         const auto init=MH_Initialize();
         if(init!=MH_OK&&init!=MH_ERROR_ALREADY_INITIALIZED) {SKSE::log::error("Body overlay MinHook init failed: {}",static_cast<int>(init));return;}
         decltype(&ThirdPersonUpdate::thunk) native{};
@@ -615,6 +626,12 @@ void releaseActorLowerBody(RE::NiAVObject* object){
     const auto actor=s.actor.get();if(actor&&actor->Is3DLoaded()&&actor->Get3D(false)==object)restoreActorLegs(s);
     auto next=std::make_shared<ActorLegMap>(*list);next->erase(object);actorLegs.store(next);
 }
+// Publish one complete pose before the actor update. The animation graph and
+// scene pass may run on different threads; never read the live controller there.
+void setStuntBody(const stunt::Pose& pose){
+    stuntBody.store(installed&&stunt::body::valid(pose)?pose:stunt::Pose{});
+}
+stunt::Pose stuntBodySnapshot(){return stuntBody.load();}
 void prepareLowerBody(RE::PlayerCharacter* player,bool fullFlight,float dt,bool highSpeed,float turn,float flightPitch,legs::LegMotionInput motion){
     if(!installed)return;
     frame.fetch_add(1);frameDelta=std::isfinite(dt)?std::clamp(dt,0.0f,0.1f):0;
@@ -625,7 +642,7 @@ void prepareLowerBody(RE::PlayerCharacter* player,bool fullFlight,float dt,bool 
     motionY=active&&std::isfinite(motion.velocity.y)?motion.velocity.y:0;
     motionZ=active&&std::isfinite(motion.velocity.z)?motion.velocity.z:0;
     motionGravity=std::isfinite(motion.gravity)?std::clamp(motion.gravity,0.1f,20.0f):4;
-    if(!active){for(auto& c:characters)c=nullptr;std::lock_guard lock(clipMutex);clips.clear();return;}
+    if(!active){setStuntBody({});for(auto& c:characters)c=nullptr;std::lock_guard lock(clipMutex);clips.clear();return;}
     RE::BSTSmartPointer<RE::BSAnimationGraphManager> manager;
     if(!player->GetAnimationGraphManager(manager)||!manager){
         diagnostic::report("body.animation-graph-missing","disable overlay for current frame",player);
@@ -635,9 +652,11 @@ void prepareLowerBody(RE::PlayerCharacter* player,bool fullFlight,float dt,bool 
     while(i<characters.size())characters[i++]=nullptr;
 }
 void resetLowerBody(){
+    setStuntBody({});
     wanted=false;fastFlight=false;bankTurn=0;pathPitch=0;for(auto& c:characters)c=nullptr;
     {std::lock_guard lock(clipMutex);clips.clear();}
     std::lock_guard lock(poseMutex);
+    stuntHandoff={};
     if(const auto list=actorLegs.load())for(const auto& [object,s]:*list){s->active=false;const auto actor=s->actor.get();if(actor&&actor->Is3DLoaded()&&actor->Get3D(false)==object)restoreActorLegs(*s);}
     actorLegs.store(nullptr);
     const auto player=RE::PlayerCharacter::GetSingleton();
@@ -656,26 +675,41 @@ float armedSprintLeanAngle(){std::lock_guard lock(poseMutex);return center.wrote
 float flightBankAngle(){std::lock_guard lock(poseMutex);return bankAngle;}
 float flightPitchAngle(){std::lock_guard lock(poseMutex);return pitchAngle;}
 void observeLowerBodyClip(RE::hkbClipGenerator* clip,const RE::hkbContext& context){
-    if(!clip||!context.character||(!logging::detailed()&&rules.empty()))return;
+    if(!clip||!context.character||(!logging::detailed()&&rules.empty()&&(!legEnabled||!oar)))return;
     bool player=false;if(wanted)for(auto& c:characters)if(c.load()==context.character){player=true;break;}
     RE::NiPointer<RE::Actor> npc;
-    if(!player){if(!actorLegs.load())return;npc=actorFlightPoseOwner(context.character).get();if(!npc)return;}
+    if(!player){
+        const auto list=actorLegs.load();if(!list||list->empty())return;
+        npc=actorFlightPoseOwner(context.character).get();if(!npc)return;
+    }
     std::string identity;
-    if(oar){const auto info=oar->GetCurrentReplacementAnimationInfo(clip);if(info.animationPath.c_str())identity=info.animationPath.c_str();
-        if(!identity.empty()&&info.variantFilename.c_str()&&info.variantFilename.c_str()[0])identity+="|variant="+std::string(info.variantFilename.c_str());}
-    if(identity.empty()&&clip->animationName.c_str())identity=clip->animationName.c_str();
-    identity=legs::canonical(identity);if(identity.empty())return;
-    const bool excluded=std::any_of(rules.begin(),rules.end(),[&](const auto& r){return legs::matches(r,identity);});
+    legs::OverlayExclusions exclusions;
+    const bool needIdentity=!rules.empty()||logging::detailed();
+    if(oar){
+        const auto info=oar->GetCurrentReplacementAnimationInfo(clip);
+        if(const auto path=info.animationPath.c_str();path&&*path){
+            exclusions.authoredLegs=legs::authoredFlightLegs(path);
+            if(needIdentity){
+                identity=legs::canonical(path);
+                if(const auto variant=info.variantFilename.c_str();variant&&*variant)
+                    identity+="|variant="+legs::canonical(variant);
+            }
+        }
+    }
+    if(identity.empty()&&needIdentity&&clip->animationName.c_str())
+        identity=legs::canonical(clip->animationName.c_str());
+    exclusions.wholeBody=!identity.empty()&&std::any_of(rules.begin(),rules.end(),[&](const auto& r){return legs::matches(r,identity);});
+    const bool excluded=exclusions.authoredLegs||exclusions.wholeBody;
     if(npc){std::lock_guard lock(poseMutex);const auto list=actorLegs.load();if(!list)return;
         const auto it=list->find(npc->Get3D(false));if(it==list->end())return;auto& s=*it->second;
-        if(excluded&&(s.clips.contains(clip)||s.clips.size()<256))s.clips[clip]={identity,true,s.tick>>32};else s.clips.erase(clip);return;
+        if(excluded&&(s.clips.contains(clip)||s.clips.size()<256))s.clips[clip]={exclusions,s.tick>>32};else s.clips.erase(clip);return;
     }
     std::lock_guard lock(clipMutex);
     // Track only exceptions. Ordinary helper/locomotion clips must not fill a
     // bounded table and prevent the actual exceptional attack from being seen.
-    if(excluded)clips[clip]={identity,true,frame.load()};else clips.erase(clip);
-    if(logging::detailed()&&logged.size()<256&&logged.insert(identity).second)
-        SKSE::log::debug("LowerBody clip: {} | keepOriginal={}",identity,excluded);
+    if(excluded)clips[clip]={exclusions,frame.load()};else clips.erase(clip);
+    if(logging::detailed()&&!identity.empty()&&logged.size()<256&&logged.insert(identity).second)
+        SKSE::log::debug("LowerBody clip: {} | keepOriginal={} authoredFlightLegs={}",identity,excluded,exclusions.authoredLegs);
 }
 void forgetLowerBodyClip(RE::hkbClipGenerator* clip){
     {std::lock_guard lock(clipMutex);clips.erase(clip);}

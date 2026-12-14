@@ -22,11 +22,11 @@ constexpr bool validGamepadButton(std::uint32_t code) {
     for(const auto& button:gamepadButtons)if(button.code==code)return true;
     return false;
 }
-inline std::string validateGamepadBindings(const std::array<std::uint32_t,3>& buttons) {
+inline std::string validateGamepadBindings(const std::array<std::uint32_t,4>& buttons) {
     for(auto code:buttons)if(!validGamepadButton(code))return "Gamepad bindings must use a single supported button, or 0 for Unbound.";
     for(std::size_t i=0;i<buttons.size();++i)
         for(std::size_t j=i+1;j<buttons.size();++j)
-            if(buttons[i]!=0&&buttons[i]==buttons[j])return "Gamepad CycleMode, Land and Descend must use different buttons.";
+            if(buttons[i]!=0&&buttons[i]==buttons[j])return "Gamepad Cycle Mode, Exit Flight, Descend and Stunt must use different buttons.";
     return {};
 }
 }

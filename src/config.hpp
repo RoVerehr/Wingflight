@@ -1,5 +1,6 @@
 #pragma once
 #include "wing_channel_policy.hpp"
+#include "wing_steering.hpp"
 #include "wing_appearance_policy.hpp"
 #include "flight.hpp"
 #include "wing_motion.hpp"
@@ -32,6 +33,7 @@ struct WingProfile {
     std::string flapSequence{"mAnimation4_Loop"};
     std::string glideSequence{"mAnimation4s"};
     std::string spreadSequence{"mAnimation1_Loop"};
+    std::string foldSequence{"mAnimation1_End"}; // Sprint dive fold; empty or missing disables it.
     std::uint32_t flapSoundID{0xC6B};
     std::uint32_t fastSoundID{};
     std::uint32_t spreadSoundID{};
@@ -42,6 +44,7 @@ struct WingProfile {
     WingTiming timing;
 };
 struct Configuration {
+    steering::Settings wingSteering;
     appearance::Settings wingAppearance;
     aerial::Settings actors;
     impact::Settings collision;
@@ -56,7 +59,10 @@ struct Configuration {
     float jumpWingOverOpenPercent{30},jumpWingOpenSeconds{.4f},jumpWingSettleSeconds{1.f};
     float jumpWingFlutterPeriod{1.f},jumpWingFlutterAmplitude{1};
     float spreadAmplitudeMultiplier{.5f};
+    bool chineseInterface{};
     bool enabled{true}, logSamples{false}, poseWhenArmed{true},faceFlight{true};
+    bool controlFlightFacing{true};
+    bool wingbeatPropulsion{false};
     bool awuCompatibility{true};
     bool glideEnabled{true};
     bool lowerBodyEnabled{true};
@@ -74,8 +80,9 @@ struct Configuration {
     float armedSprintLeanDegrees{60},armedSprintLeanIn{0.5f},armedSprintLeanOut{0.5f};
     float lowerBodyBlendIn{0.30f},lowerBodyBlendOut{0.25f};
     legs::LegRelaxation legRelaxation;
-    std::uint32_t modeKey{37}, landKey{46}, descendKey{29};
-    std::uint32_t padMode{0}, padLand{0}, padDescend{0};
+    static constexpr std::uint32_t defaultStuntKey=45; // X
+    std::uint32_t modeKey{37}, landKey{46}, descendKey{29}, stuntKey{defaultStuntKey};
+    std::uint32_t padMode{0}, padLand{0}, padDescend{0}, padStunt{0};
     float deadzone{0.2f},glideHoldSeconds{0.25f},jumpHeightMultiplier{1.0f};
     std::vector<WingProfile> profiles;
 };

@@ -105,7 +105,13 @@ void observeContinuousWingClip(const RE::hkbClipGenerator* clip,float before,flo
 }
 bool Wings::initialize(float amplitude){artReady_=runtime_.install(amplitude);return artReady_;}
 void Wings::advanceVisual(float delta){runtime_.advance(delta);registered_.advance(delta);advanceVampireWings(delta);if(logicalActive_)logical_.advance(delta);}
-void Wings::clearVisual(bool smooth){clearContinuousBinding();strokeSound_.reset();fastSound_.reset();flutterSound_.reset();runtime_.release(smooth);registered_.release(smooth);releaseVampireWings(smooth);nativeActive_=logicalActive_=registeredActive_=false;logical_.reset();}
+void Wings::clearRegistrationSounds(){
+    if(!soundRegistration_)return;
+    const auto key=soundRegistration_.get();
+    sounds_.erase(key);fastSounds_.erase(key);spreadSounds_.erase(key);
+    soundRegistration_.reset();
+}
+void Wings::clearVisual(bool smooth){clearContinuousBinding();clearRegistrationSounds();strokeSound_.reset();fastSound_.reset();flutterSound_.reset();runtime_.release(smooth);registered_.release(smooth);releaseVampireWings(smooth);nativeActive_=logicalActive_=registeredActive_=false;logical_.reset();}
 WingPlayback Wings::prepareVisual(WingMatch match){
     if(registeredWing(match.profile)){
         if(!registeredActive_){runtime_.release(false);releaseVampireWings(false);logicalActive_=nativeActive_=false;registeredActive_=true;}
@@ -177,6 +183,19 @@ void Wings::playJumpOpeningSound(WingMatch match){
     SKSE::log::debug("Jump wing opening sound: built={} played={}",built,played);
     if(!built||!played)diagnostic::report(!built?"sound.handle-build-failed":"sound.play-failed","skip jump opening sound",match.owner,"jump-opening");
 }
+void Wings::playBrakeBeat(WingMatch match){
+    if(!match.profile||!match.profile->awuCompatibility||!wingSoundActor(match.owner,match.effect,false)
+        ||match.owner->AsActorState()->IsSwimming())return;
+    const auto found=sounds_.find(match.profile);
+    auto descriptor=found==sounds_.end()?nullptr:found->second;
+    if(!descriptor&&match.profile->flapSoundFiles.empty())return;
+    RE::BSSoundHandle handle;
+    const bool built=buildWingSound(handle,descriptor,match.profile->flapSoundFiles,0x1A2FF);
+    bool played=false;
+    if(built){handle.SetPosition(match.owner->GetPosition());if(auto node=match.owner->Get3D())handle.SetObjectToFollow(node);played=handle.Play();}
+    SKSE::log::debug("Brake beat sound: built={} played={}",built,played);
+    if(!built||!played)diagnostic::report(!built?"sound.handle-build-failed":"sound.play-failed","skip brake beat sound",match.owner,"brake-beat");
+}
 bool Wings::parkInvisibleGlide(){return registeredActive_?registered_.parkFast():logicalActive_?logical_.parkFast():nativeActive_?parkVampireFast():runtime_.parkFast();}
 void Wings::setFlapRate(float rate){if(registeredActive_)registered_.powerRate(rate);else if(logicalActive_)logical_.powerRate(rate);else if(nativeActive_)rateVampireWings(rate);else runtime_.powerRate(rate);}
 void Wings::updateGlideRate(float fast,float spread){if(registeredActive_)registered_.loopRate(fast,spread);else if(logicalActive_)logical_.loopRate(fast,spread);else if(nativeActive_)loopRateVampireWings(fast,spread);else runtime_.loopRate(fast,spread);}
@@ -184,6 +203,7 @@ void Wings::updatePowerPitch(float degrees){if(registeredActive_){registered_.pi
 void Wings::resolve(const Configuration& cfg) {
     resetWingModelCache();
     loadWingRegistrations();
+    clearRegistrationSounds();
     effects_.clear();
     sounds_.clear();
     fastSounds_.clear();
@@ -243,7 +263,11 @@ void Wings::resolve(const Configuration& cfg) {
         SKSE::log::info("Wing adapter {} resolved {}/{} visible effects", profile.id, count, profile.effectIDs.size());
     }
 }
-void Wings::updatePowerSound(WingMatch match,const WingPlayback& playback){
+void Wings::updatePowerSound(WingMatch match,const WingPlayback& playback,bool powerStroke,bool quiet){
+    if(soundRegistration_!=match.registration){
+        clearRegistrationSounds();
+        soundRegistration_=match.registration;
+    }
     if(match.profile&&!match.profile->soundPlugin.empty()&&match.profile->soundPlugin!=match.profile->plugin
         &&match.profile->flapSoundFiles.empty()&&match.profile->fastSoundFiles.empty()&&match.profile->spreadSoundFiles.empty()){
         const auto data=RE::TESDataHandler::GetSingleton();
@@ -259,7 +283,7 @@ void Wings::updatePowerSound(WingMatch match,const WingPlayback& playback){
     const bool effectless=registeredWing(match.profile)&&(!match.profile->armorIDs.empty()||match.profile->animationless);
     if(!match.profile||(match.profile->nativeVampire?!isNativeVampireLord(match.owner):!wingSoundActor(match.owner,match.effect,effectless))){strokeSound_.reset();fastSound_.reset();flutterSound_.reset();return;}
     const auto& profile=*match.profile;
-    const bool power=strokeSound_.update(playback.found&&playback.active,playback.phase,
+    const bool power=strokeSound_.update(powerStroke&&playback.found&&playback.active,playback.phase,
         playback.flapWeight,playback.frequency,profile.flapSoundPhase,profile.timing.downstrokeEnd);
     const bool fast=fastSound_.update(playback.found&&playback.gliding,playback.glidePhase,
         playback.glideWeight,playback.glideFrequency,profile.fastSoundPhase,1.0f);
@@ -270,7 +294,7 @@ void Wings::updatePowerSound(WingMatch match,const WingPlayback& playback){
         const auto found=descriptors.find(match.profile);
         auto descriptor=found==descriptors.end()?nullptr:found->second;
         if(!descriptor&&files.empty()){
-            const bool configured=std::string_view(kind)=="power-stroke"?profile.flapSoundID!=0
+            const bool configured=(std::string_view(kind)=="power-stroke"||std::string_view(kind)=="brake-stroke")?profile.flapSoundID!=0
                 :std::string_view(kind)=="fast-flap"?profile.fastSoundID!=0:profile.spreadSoundID!=0&&profile.spreadSoundVolume>0;
             if(configured)diagnostic::report("sound.descriptor-unresolved","skip sound playback",match.owner,kind);
             return;
@@ -281,10 +305,12 @@ void Wings::updatePowerSound(WingMatch match,const WingPlayback& playback){
         SKSE::log::debug("Runtime {} sound: phase={:.4f} built={} played={} source={} descriptor={:08X}",kind,phase,built,played,files.empty()?"descriptor":"file",descriptor?descriptor->GetFormID():0);
         if(!built||!played)diagnostic::report(!built?"sound.handle-build-failed":"sound.play-failed","skip this playback",match.owner,kind);
     };
+    // Consume muted phase crossings so they cannot fire late on handoff.
+    if(quiet)return;
     if(power)play(sounds_,profile.flapSoundFiles,"power-stroke",playback.phase,0x1A2FF);
     if(fast)play(fastSounds_,profile.fastSoundFiles,"fast-flap",playback.glidePhase,0x5A28A);
     if(flutter)play(spreadSounds_,profile.spreadSoundFiles,"flutter-glide",playback.spreadPhase,0x5A28A,
-        profile.spreadSoundVolume*std::clamp(playback.spreadWeight,0.0f,1.0f));
+        profile.spreadSoundVolume*std::clamp(playback.spreadWeight,0.0f,1.0f)*std::clamp(playback.spreadAudible,0.0f,1.0f));
 }
 bool Wings::hasWingSource(RE::Actor* actor)const{
     if(!actor)return false;

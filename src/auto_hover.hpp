@@ -17,6 +17,13 @@ public:
     void manualClimb(){followManual_=true;ground_=false;}
     void automaticDownstroke(){followManual_=false;}
     void descend(float height){base_=height;followManual_=false;}
+    // The whole hover moves with a sprint brake's vertical travel. A climb that
+    // a ceiling stopped must not leave the reference above it.
+    void carry(float rise){
+        if(!known_||!std::isfinite(rise))return;
+        base_+=rise;
+        if(rise>0)base_=std::min(base_,height_+rise+1.5f);
+    }
     // A retained floor sets a low reference. Its automatic beats only reach
     // that height: the floor has absorbed the fall an airborne beat cancels.
     void settle(float base){base_=base;known_=true;followManual_=false;ground_=true;}
@@ -24,6 +31,29 @@ public:
     float riseCeiling(float gravity) const{
         return std::sqrt(2.0f*std::max(0.0f,gravity)*std::max(0.0f,base_-height_));
     }
+    // Estimate the impulse needed to reach the hover reference at the next
+    // low point. Lift is front-loaded: the centroid of our variable-rate
+    // downstroke is about 44% of the way through it. Never pull down or add
+    // the full hover impulse just because a movement beat was requested.
+    float supportImpulse(float vz,float gravity,float down,float up,float regularDown,float maximum)const{
+        if(!known_||ground_)return maximum;
+        const float horizon=down+up+.44f*regularDown;
+        const float remaining=horizon-.44f*down;
+        const float drop=.5f*gravity*horizon*horizon-vz*horizon;
+        return std::clamp((drop-offset())/std::max(.01f,remaining),0.f,maximum);
+    }
+    // A level movement beat leaves less upward momentum. Do not spend a
+    // whole slow recovery if the next normal beat would arrive below target.
+    float safeRaise(float velocity,float gravity,float lead,float down,float impulse)const{
+        if(!known_||ground_||!due(velocity,gravity,lead,down,impulse))return lead;
+        float low=0,high=lead;
+        for(int i=0;i<10;++i){
+            const float middle=.5f*(low+high);
+            if(due(velocity,gravity,middle,down,impulse))high=middle;else low=middle;
+        }
+        return low;
+    }
+    bool followingClimb()const{return followManual_;}
     float base() const{return base_;}
     float offset() const{return height_-base_;}
     // Forecast the SAME altitude request rule without changing the reference or

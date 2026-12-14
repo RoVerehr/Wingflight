@@ -1,6 +1,7 @@
 #include "flight_audio.hpp"
 #include "diagnostics.hpp"
 #include <SKSE/SKSE.h>
+#include <memory>
 #include <unordered_set>
 #include <vector>
 
@@ -37,7 +38,17 @@ void installBreathConditions(RE::PlayerCharacter* player){
     // (speaker != player OR Wingflight_MuteSprintBreath == 0) AND originals.
     // Native dialogue selection skips the line cleanly before voice allocation.
     // These are ordinary in-memory conditions, never written to a plugin/save.
+    std::size_t attached=0;
     for(auto* info:breathInfos){
+        // GetGraphVariableInt owns a BSFixedString object. Skyrim destroys
+        // and frees that object with the game heap when it tears down each
+        // condition. Share the interned text, never the wrapper's address.
+        auto* name=RE::malloc<RE::BSFixedString>();
+        if(!name){
+            SKSE::log::warn("Sprint breath: no condition storage for {:08X}",info->GetFormID());
+            continue;
+        }
+        std::construct_at(name,breathConditionName);
         auto* npc=new RE::TESConditionItem();
         auto* inactive=new RE::TESConditionItem();
         npc->data.functionData.function=RE::FUNCTION_DATA::FunctionID::kGetIsReference;
@@ -45,16 +56,15 @@ void installBreathConditions(RE::PlayerCharacter* player){
         npc->data.comparisonValue.f=0;
         npc->data.flags.isOR=true;
         inactive->data.functionData.function=RE::FUNCTION_DATA::FunctionID::kGetGraphVariableInt;
-        // The native condition forwards parameter 1 as const BSFixedString&
-        // to IAnimationGraphManagerHolder::GetGraphVariableInt, not char*.
-        inactive->data.functionData.params[0]=&breathConditionName;
+        inactive->data.functionData.params[0]=name;
         inactive->data.comparisonValue.f=0;
         inactive->next=info->objConditions.head;
         npc->next=inactive;
         info->objConditions.head=npc;
+        ++attached;
     }
     installed=true;
-    SKSE::log::info("Flight sprint-breath condition guard installed: {} dialogue infos; NPCs and grounded player unchanged",breathInfos.size());
+    SKSE::log::info("Flight sprint-breath condition guard installed: {} dialogue infos; NPCs and grounded player unchanged",attached);
 }
 }
 void initializeFlightAudio(bool muteBreath){

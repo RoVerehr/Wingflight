@@ -4,6 +4,7 @@
 #include <SKSE/SKSE.h>
 #include <Windows.h>
 #include <charconv>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -138,6 +139,19 @@ std::string migrateSettingsText(std::string_view original) {
     const auto groundDescent=std::make_pair(std::string("flight"),std::string("grounddescentspeed"));
     const auto descent=std::make_pair(std::string("flight"),std::string("descentspeed"));
     if(!old.contains(descent)&&old.contains(groundDescent))old[descent]=old.at(groundDescent);
+    // Keep custom pre-Stunt bindings, even if the scan code was saved as 45.0.
+    if(!old.contains({"keyboard","stunt"})){
+        for(const auto key:{"cyclemode","land","descend"}){
+            const auto it=old.find({"keyboard",key});
+            if(it==old.end())continue;
+            char* end{};
+            const auto code=std::strtof(it->second.c_str(),&end);
+            if(*end=='\0'&&code==static_cast<float>(Configuration::defaultStuntKey)){
+                old[{"keyboard","stunt"}]="0";
+                break;
+            }
+        }
+    }
     std::string output,section,line;std::istringstream lines{std::string(settingsTemplate)};
     while(std::getline(lines,line)){
         if(!line.empty()&&line.back()=='\r')line.pop_back();
@@ -174,7 +188,7 @@ Configuration loadAndMigrateConfiguration() {
         bool recovered{};
         auto configuration=replaceIni(path,original,updated,true,legacy,source,&recovered);
         if(!recovered&&(!original.present||updated!=original.bytes))
-            SKSE::log::info("Player settings schema 0.4.5-2: path={} imported={} recognized values preserved, missing keys added, obsolete keys removed",path.string(),!original.present);
+            SKSE::log::info("Player settings schema 1.0: path={} imported={} recognized values preserved, missing keys added, obsolete keys removed",path.string(),!original.present);
         return configuration;
     }catch(const std::exception& error){
         SKSE::log::error("Player settings startup error: file={} reason={}; {} in memory, original files retained; DLL loading continues",selected.string(),error.what(),parsedSource?"using readable settings":"using defaults");
@@ -189,6 +203,8 @@ std::string updateLiveSettingsText(std::string_view original, Configuration sett
         values[normalized(setting.section)][normalized(setting.key)]=numberText(setting.value(settings));
     values["flight"]["disablesprintwhenarmed"]=settings.disableSprintWhenArmed?"1":"0";
     values["flight"]["allowoverencumberedflight"]=settings.tuning.allowOverencumberedFlight?"1":"0";
+    values["flight"]["controlflightfacing"]=settings.controlFlightFacing?"1":"0";
+    values["flight"]["wingbeatpropulsion"]=settings.wingbeatPropulsion?"1":"0";
     values["flight"]["endflightonground"]=settings.tuning.endFlightOnGround?"1":"0";
     values["flight"]["groundwingidle"]=settings.tuning.groundWingIdle?"1":"0";
     values["npcflight"]["enabled"]=settings.actors.enabled?"1":"0";
@@ -197,6 +213,7 @@ std::string updateLiveSettingsText(std::string_view original, Configuration sett
     char effectText[8];const auto [effectEnd,effectError]=std::to_chars(effectText,effectText+sizeof(effectText),settings.actors.autoWingsEffect,16);
     if(effectError!=std::errc{}||effectEnd-effectText>6)throw std::runtime_error("Cannot serialize temporary AWU wing choice.");
     values["npcflight"]["autowingseffect"]=std::string(6-(effectEnd-effectText),'0')+std::string(effectText,effectEnd);
+    values["general"]["chineseinterface"]=settings.chineseInterface?"1":"0";
     values["general"]["detailedlogging"]=settings.logSamples?"1":"0";
     values["jump"]["controlwinganimations"]=settings.controlJumpWingAnimations?"1":"0";
     values["jump"]["foldwingswhilesneaking"]=settings.foldWingsWhileSneaking?"1":"0";
@@ -207,9 +224,11 @@ std::string updateLiveSettingsText(std::string_view original, Configuration sett
     values["keyboard"]["cyclemode"]=std::to_string(settings.modeKey);
     values["keyboard"]["land"]=std::to_string(settings.landKey);
     values["keyboard"]["descend"]=std::to_string(settings.descendKey);
+    values["keyboard"]["stunt"]=std::to_string(settings.stuntKey);
     values["gamepad"]["cyclemode"]=std::to_string(settings.padMode);
     values["gamepad"]["land"]=std::to_string(settings.padLand);
     values["gamepad"]["descend"]=std::to_string(settings.padDescend);
+    values["gamepad"]["stunt"]=std::to_string(settings.padStunt);
     const auto eol=original.find("\r\n")!=original.npos?"\r\n":"\n";
     std::string output,section;
     std::map<std::string,bool> seenSections;

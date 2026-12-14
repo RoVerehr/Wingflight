@@ -5,6 +5,11 @@
 namespace wingflight {
 inline constexpr std::uint32_t flightStateRecord=0x57464C54; // Existing WFLT v1.
 inline constexpr std::uint32_t flightModeRecord=0x57464D44;  // WFMD v1.
+enum class FlightStart { started, blocked, waitingForAssets };
+inline constexpr float resumeWindow=5.f;
+inline bool retrySavedFlight(FlightStart result,float elapsed){
+    return result==FlightStart::waitingForAssets&&elapsed<resumeWindow;
+}
 struct FlightSaveState {
     int resumeMode{-1};
     Mode preferredMode{Mode::free};

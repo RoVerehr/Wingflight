@@ -1,5 +1,6 @@
 #pragma once
 #include <cmath>
+#include <optional>
 #include "diagnostics.hpp"
 
 namespace wingflight {
@@ -16,6 +17,12 @@ public:
     void release(float& value){
         if(active_&&value==0)value=original_;
         active_=false;
+    }
+    std::optional<float> transfer(float value){
+        const bool restoreLater=active_&&value==0;
+        active_=false;
+        if(restoreLater)return original_;
+        return std::nullopt;
     }
 private:
     bool active_{};

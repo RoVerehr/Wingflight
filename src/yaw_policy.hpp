@@ -2,19 +2,46 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include "diagnostics.hpp"
 namespace wingflight {
 enum class YawResult:std::uint8_t { OK,NotOwner,MustKeep,AlreadyGiven,AlreadyTaken,BadThread };
-inline bool wantsFlightFacing(bool enabled,bool fullFlight,float forward,float horizontal,
-    bool armed,bool attacking,bool blocking) {
-    return enabled&&fullFlight&&forward>0.05f&&horizontal>0.1f
-        &&(!armed || (!attacking&&!blocking));
+// Keep yaw ownership while hovering too, before TDM sees the next movement key.
+inline bool wantsFlightFacing(bool fullFlight,bool armed,bool attacking,bool blocking) {
+    return fullFlight && (!armed || (!attacking && !blocking));
 }
-// Body facing follows the requested direction, not momentum left over from
-// backing up. Forward/right are camera-relative planar input components.
-inline float requestedFlightYaw(float cameraYaw,float right,float forward) {
-    return cameraYaw+std::atan2(right,forward);
+enum class FlightFacingMode { native, hold, follow };
+struct FlightFacingRequest {
+    FlightFacingMode mode{FlightFacingMode::native};
+    float yaw{};
+};
+inline FlightFacingRequest flightFacingRequest(bool allowed,bool cameraRelative,bool forwardFlight,
+    float right,float forward,float planarForward,float cameraYaw) {
+    if(!allowed)return {};
+    if(!cameraRelative){
+        // The original forward/diagonal assist. Pure strafe, back and hover belong to TDM.
+        if(!forwardFlight)return {};
+        return {FlightFacingMode::follow,cameraYaw+std::atan2(right,planarForward)};
+    }
+    // The stick deadzone is already applied. Releasing WASD frees the camera
+    // immediately, even while the physics controller is braking or rising.
+    if(right==0.f&&forward==0.f)return {FlightFacingMode::hold,0.f};
+    return {FlightFacingMode::follow,cameraYaw};
 }
+class HoverHeading {
+public:
+    void reset(){held_.reset();}
+    float target(FlightFacingRequest request,float actorYaw){
+        if(request.mode==FlightFacingMode::hold){
+            if(!held_)held_=actorYaw;
+            return *held_;
+        }
+        reset();
+        return request.yaw;
+    }
+private:
+    std::optional<float> held_;
+};
 inline float facingYaw(float current,float desired,float dt,float response) {
     if (!std::isfinite(current)||!std::isfinite(desired)||!std::isfinite(dt)||dt<=0) {
         if(!std::isfinite(current)||!std::isfinite(desired)||!std::isfinite(dt)||dt<0)

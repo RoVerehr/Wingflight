@@ -9,15 +9,34 @@ using LegPose=std::array<Quaternion,8>;
 struct LegPoseAnimation {
     float duration{};unsigned frames{};
     std::array<vampire::Curve,8> rotations;
-    static LegPoseAnimation read(std::span<const std::uint8_t> bytes){
+    template<class ResolveRig>
+    static LegPoseAnimation read(std::span<const std::uint8_t> bytes,ResolveRig&& resolveRig){
         vampire::Packfile file(bytes);const auto object=file.object("hkaSplineCompressedAnimation");
         const auto count=file.u(object+0x18);
+        vampire::Packfile::require(count>0&&count<=1024,"leg animation track count");
         const auto annotationBytes=file.array(object+0x28,24,1024);
-        vampire::Packfile::require(annotationBytes.size()/24==count,"leg pose needs named animation tracks");
+        vampire::Packfile::require(annotationBytes.size()/24<=count,"too many annotation tracks");
         vampire::Skeleton trackLayout;trackLayout.names.resize(count);
-        const auto annotations=file.ptr(object+0x28);
-        for(unsigned i=0;i<count;++i)trackLayout.names[i]=file.text(file.ptr(annotations+24*i));
-        const auto animation=vampire::Animation::read(bytes,trackLayout);
+        if(!annotationBytes.empty()){
+            const auto annotations=file.ptr(object+0x28);
+            for(std::size_t i=0;i<annotationBytes.size()/24;++i)
+                trackLayout.names[i]=file.optionalText(annotations+24*i);
+        }
+        const auto binding=file.object("hkaAnimationBinding");
+        auto indices=file.array(binding+0x20,2,1024);
+        const bool needsRig=std::any_of(poseBoneNames.begin(),poseBoneNames.end(),[&](const auto name){
+            return std::find(trackLayout.names.begin(),trackLayout.names.end(),name)==trackLayout.names.end();
+        });
+        // Annotation names describe tracks. Binding indices describe bones on the source rig.
+        // An identity-bound extended rig can have extra tracks beyond the installed skeleton.
+        const auto& rig=needsRig?resolveRig(file.optionalText(binding+0x10)):trackLayout;
+        const auto animation=vampire::Animation::read(bytes,indices.empty()?trackLayout:rig);
+        if(needsRig){
+            for(unsigned i=0;i<count;++i){
+                const auto bone=animation.boneIndices[i];
+                if(trackLayout.names[i].empty()&&bone<rig.names.size())trackLayout.names[i]=rig.names[bone];
+            }
+        }
         LegPoseAnimation result;result.duration=animation.duration;result.frames=animation.frames;
         for(unsigned i=0;i<poseBoneNames.size();++i){
             auto found=std::find(trackLayout.names.begin(),trackLayout.names.end(),poseBoneNames[i]);
@@ -27,6 +46,11 @@ struct LegPoseAnimation {
             result.rotations[i]=animation.rotations.at(track);
         }
         return result;
+    }
+    static LegPoseAnimation read(std::span<const std::uint8_t> bytes){
+        return read(bytes,[](std::string_view)->const vampire::Skeleton& {
+            throw std::runtime_error("unnamed leg tracks require the source skeleton");
+        });
     }
     LegPose sample(float seconds)const{
         LegPose result;

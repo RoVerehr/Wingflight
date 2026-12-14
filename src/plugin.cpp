@@ -1,4 +1,5 @@
 #include <RE/Skyrim.h>
+#include "callback_slot.hpp"
 #include "actor_state.hpp"
 #include <SKSE/SKSE.h>
 #include <Windows.h>
@@ -23,9 +24,11 @@
 #include "flight_pitch.hpp"
 #include "footstep_policy.hpp"
 #include "flight_audio.hpp"
+#include "flight_effects.hpp"
 #include "armed_idle_policy.hpp"
 #include "armed_sprint_clip.hpp"
 #include "flight_pose.hpp"
+#include "flight_direction.hpp"
 #include "flight_pose_policy.hpp"
 #include "settings_menu.hpp"
 #include "settings_file.hpp"
@@ -37,7 +40,7 @@
 #include "controller_support.hpp"
 #include "external_flight_policy.hpp"
 #include "airborne_exit.hpp"
-#include "gamepad_input.hpp"
+#include "flight_buttons.hpp"
 #include "menu_flight_pause.hpp"
 #include "diagnostics.hpp"
 #include "flight_collision.hpp"
@@ -46,6 +49,7 @@
 #include "jump_wing_preview.hpp"
 #include "actor_flight.hpp"
 #include "logging.hpp"
+#include "brake_flight.hpp"
 
 namespace {
 using namespace wingflight;
@@ -71,12 +75,19 @@ struct OwnedGravity {
         if(controller)lease.apply(controller->gravity);
     }
 } ownedGravity;
+RE::TESGlobal* freeClimbState{};
+bool freeClimbOwnsPlayer{};
+std::optional<float> gravityBeforeFreeClimb;
+RE::NiPointer<RE::bhkCharacterController> freeClimbController;
+
+bool freeClimbAttached(){return freeClimbState&&freeClimbState->value==100.0f;}
+
 Wings wings;
 std::atomic_bool ready{};
 bool loaded{}, resetGraphs{true};
 int resumeMode{-1};
 Mode preferredFlightMode{Mode::free};
-float resumeWait{}, sampleTimer{}, wingRetry{}, ceilingTimer{}, bodyRetry{};
+float resumeWait{}, resumeRetry{}, sampleTimer{}, wingRetry{}, ceilingTimer{}, bodyRetry{};
 // Brief wing-visual or graph-variable gaps (rebinds, other animation mods) are
 // tolerated; only a persistent failure ends flight.
 float visualMissing{}, graphMissing{};
@@ -89,9 +100,31 @@ ArmedSprintLatch armedSprintLatch;
 WingMotion wingMotion;
 BodyMotion bodyMotion;
 float flightBankTurn{};
+steering::Maneuvers wingManeuvers;
+// Sprint brake animated in Blender ("Wingflight - Brake Animation", WF-066); replaces the single counterstroke.
+brake::Controller sprintBrake;
+// DetailedLogging: per-frame wing positions around the brake handoff (WF-066 jump check).
+float brakeTraceSeconds{};RE::NiPoint3 brakeTraceTip{};
+RE::NiPoint3 bodyRelative(RE::NiAVObject* root,const char* name){
+    auto node=root?root->GetObjectByName(name):nullptr;
+    if(!node)return {NAN,NAN,NAN};
+    return root->world.rotate.Transpose()*(node->world.translate-root->world.translate);
+}
+steering::BodyAction bodyAction;
+pose::TravelInput travelInput;
+void clearManeuvers(){
+    resetFlightEffects();
+    wingManeuvers.reset();sprintBrake={};bodyAction={};travelInput={};
+    flight.clearStunt();setStuntBody({});wings.setStuntWings({});
+}
 FlightFacing flightFacing;
 WingBlend wingBlend;
 WingBlend fastBlend;
+// Sprint postures (WF-066): level rhythm, dive fold and the overlay ownership.
+sprint::Rhythm sprintRhythm;
+WingBlend sprintStyleBlend;
+sprint::Posture loggedSprintPosture{sprint::Posture::level};
+bool loggedSprintGlide{};
 AirInput airInput;
 JumpBoost jumpBoost;
 JumpWingPreview jumpWingPreview;
@@ -147,7 +180,7 @@ void adoptFlightController(RE::bhkCharacterController* live){
     SKSE::log::info("Flight controller replaced: previous={:X} current={:X}; continuing flight on the live controller; rawSupported={} heldSupported={} supportHandoff={}",
         reinterpret_cast<std::uintptr_t>(flightController),reinterpret_cast<std::uintptr_t>(live),
         physicalSupported(live),controllerSupport.supported(physicalSupported(live)),controllerSupport.pending());
-    flightController=live;flightCollision.reset();ceilingTimer=0;
+    flightController=live;flightCollision.reset();flight.resetPropulsion();ceilingTimer=0;
 }
 bool nativeBatAnimationDriven(RE::PlayerCharacter* actor){
     bool value{};return ready&&loaded&&flight.flying()&&usesVampireLordBehavior(actor)&&actorGraphSafe(actor)
@@ -161,6 +194,12 @@ bool armedFlightGate(RE::PlayerCharacter* player,bool enabled){
         presentationSupported(controller));
 }
 bool armedIdleEligible(RE::PlayerCharacter* player){return armedFlightGate(player,config.armedFlightIdle);}
+bool firstPersonSprintIdleEligible(RE::PlayerCharacter* player){
+    if(!ready||!loaded||!flight.flying()||!actorGraphSafe(player)||player->IsInKillMove())return false;
+    const auto camera=RE::PlayerCamera::GetSingleton();
+    const auto controller=player->GetCharController();
+    return camera&&camera->IsInFirstPerson()&&controller&&controller==flightController&&!supported(controller);
+}
 bool unarmedPoseEligible(RE::PlayerCharacter* player){
     if(!player||!actorGraphSafe(player))return false;
     const auto controller=player->GetCharController();
@@ -194,6 +233,7 @@ struct FlightMenuEvents : RE::BSTEventSink<RE::MenuOpenCloseEvent> {
 } flightMenuEvents;
 struct InputState {
     struct Held { bool forward{}, back{}, left{}, right{}, jump{}, down{}, sprint{}; };
+    stunt::Look look;
     std::array<Held, 3> held{};
     float stickX{}, stickY{};
     bool flap{}, takeoff{},cycle{},land{},released{};
@@ -211,18 +251,28 @@ void discardExternalFlightInput(){
     bool held{};for(const auto& device:input.held)held|=device.jump;
     airInput.cancel(held);
     input.flap=input.takeoff=input.cycle=input.land=input.released=false;
+    input.look={};
     jumpBoost.reset();groundJumpRequested=false;
 }
 struct InputEvents : RE::BSTEventSink<RE::InputEvent*> {
     RE::BSEventNotifyControl ProcessEvent(RE::InputEvent* const* events, RE::BSTEventSource<RE::InputEvent*>*) override {
         if (!ready || !loaded || !events) { return RE::BSEventNotifyControl::kContinue; }
-        if (worldPaused()) { clearInput(); return RE::BSEventNotifyControl::kContinue; }
+        if (worldPaused()||freeClimbAttached()) { clearInput(); return RE::BSEventNotifyControl::kContinue; }
         std::lock_guard lock(inputMutex);
         for (auto event = *events; event; event = event->next) {
+            if(const auto mouse=event->AsMouseMoveEvent()){
+                input.look.mouseUp-=static_cast<float>(mouse->mouseInputY);
+                continue;
+            }
+            if(event->GetEventType()==RE::INPUT_EVENT_TYPE::kDeviceConnect){
+                input.look.stickUp=0;
+            }
             if (const auto axis = event->AsThumbstickEvent()) {
                 if (axis->IsLeft()) {
                     input.stickX = axis->xValue; input.stickY = axis->yValue;
                     stick(input.stickX, input.stickY, config.deadzone);
+                }else if(axis->IsRight()){
+                    input.look.stickUp=std::abs(axis->yValue)>.24f?axis->yValue:0.f;
                 }
                 continue;
             }
@@ -231,7 +281,7 @@ struct InputEvents : RE::BSTEventSink<RE::InputEvent*> {
             const bool pad = button->device == RE::INPUT_DEVICE::kGamepad;
             const bool keyboard = button->device == RE::INPUT_DEVICE::kKeyboard;
             auto& held = input.held[pad ? 1 : keyboard ? 0 : 2];
-            const auto id = pad?canonicalGamepadButton(button->GetIDCode()):button->GetIDCode();
+            const auto binding = flightButton(button->GetDevice(), button->GetIDCode());
             const std::string_view name = button->QUserEvent().c_str();
             const bool pressed = button->IsPressed();
             const bool edge = button->IsDown();
@@ -253,12 +303,10 @@ struct InputEvents : RE::BSTEventSink<RE::InputEvent*> {
                 if(button->IsUp())input.released=true;
                 held.jump = pressed;
             }
-            auto matches = [&](unsigned key, unsigned gamepad) {
-                return keyboard ? key != 0 && id == key : pad && gamepad != 0 && id == gamepad;
-            };
-            if (edge && matches(config.modeKey, config.padMode)) { input.cycle = true; }
-            if (edge && matches(config.landKey, config.padLand)) { input.land = true; }
-            if (matches(config.descendKey, config.padDescend)) { held.down = pressed; }
+            if (edge && binding.matches(config.modeKey, config.padMode)) { input.cycle = true; }
+            if (edge && binding.matches(config.landKey, config.padLand)) { input.land = true; }
+            if (binding.matches(config.descendKey, config.padDescend)) { held.down = pressed; }
+            if(edge&&binding.matches(config.stuntKey,config.padStunt))input.look.tap=true;
         }
         return RE::BSEventNotifyControl::kContinue;
     }
@@ -273,6 +321,8 @@ Controls consumeInput() {
         result.up |= held.jump; result.down |= held.down; result.sprint |= held.sprint;
     }
     result.right += input.stickX; result.forward += input.stickY;
+    result.look=input.look;
+    input.look.mouseUp=0;input.look.tap=false;
     result.flap = input.flap; result.takeoff = input.takeoff; result.cycle = input.cycle; result.land = input.land;
     result.jumpPressed=input.flap;result.airPress=input.takeoff;result.jumpReleased=input.released;
     input.flap = input.takeoff = input.cycle = input.land = input.released = false;
@@ -451,6 +501,7 @@ void pay(RE::Actor* player, float cost) {
     if (cost > 0) { player->AsActorValueOwner()->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kStamina, -cost); }
 }
 void finish(RE::PlayerCharacter* player, WingMatch match, const char* reason, bool freeFall=false, bool endedFullFlight=false) {
+    clearManeuvers();
     // tick may already have reset flight (manual exit, landing or exhaustion).
     // Each exit owns fresh debounce/retry state, even on the same wing ART.
     if(flight.flying()||endedFullFlight){wings.resetGroundRecovery();flightExitWings.begin();}
@@ -492,6 +543,43 @@ void finish(RE::PlayerCharacter* player, WingMatch match, const char* reason, bo
         if (freeFall) { player->NotifyAnimationGraph(RE::BSFixedString("JumpFall")); }
     } else { resetGraphs = true;resetHeldWings(); }
 }
+
+bool yieldToFreeClimb(RE::PlayerCharacter* player,float dt){
+    if(!ready||!loaded||!freeClimbState)return false;
+    const bool attached=freeClimbAttached();
+    if(!attached&&!freeClimbOwnsPlayer)return false;
+    auto* controller=actorGraphSafe(player)?player->GetCharController():nullptr;
+    if(!attached){
+        // FreeClimb restores the gravity it sampled when it attached. If it
+        // inherited Wingflight's zero, restore the pre-flight value after release.
+        const bool restore=gravityBeforeFreeClimb&&controller&&controller==freeClimbController.get()&&controller->gravity==0.0f;
+        if(restore)controller->gravity=*gravityBeforeFreeClimb;
+        SKSE::log::info("FreeClimb released player: gravity restored={} value={}",restore,controller?controller->gravity:0.0f);
+        gravityBeforeFreeClimb.reset();freeClimbController.reset();freeClimbOwnsPlayer=false;
+        discardExternalFlightInput();
+        return false;
+    }
+    if(!freeClimbOwnsPlayer){
+        freeClimbOwnsPlayer=true;
+        if(controller&&ownedGravity.controller.get()==controller){
+            gravityBeforeFreeClimb=ownedGravity.lease.transfer(controller->gravity);
+            ownedGravity.controller.reset();
+        }
+        SKSE::log::info("FreeClimb took player control: flight={} deferred gravity={}",flight.active(),gravityBeforeFreeClimb.has_value());
+        finish(player,{},"FreeClimb wall traversal");
+        prepareLowerBody(player,false,dt);
+        prepareArmedSprintIdle(player,false,false);
+        prepareFlightPose(player,false);
+        sceneFlightPending=false;resumeMode=-1;resumeWait=0;
+        discardExternalFlightInput();clearInput();
+    }
+    if(controller&&gravityBeforeFreeClimb)freeClimbController.reset(controller);
+    // Flight simulation yields, but the wing driver's cosmetic release must
+    // keep ticking or the last sampled wingbeat stays frozen against the wall.
+    if(std::isfinite(dt)&&dt>0&&!worldPaused())wings.advanceVisual(std::min(dt,0.1f));
+    return true;
+}
+
 float cameraYaw(RE::PlayerCharacter* player) {
     const auto camera = RE::PlayerCamera::GetSingleton();
     if (!camera || !camera->currentState) { return player->GetAngleZ(); }
@@ -512,34 +600,35 @@ const char* modeName(Mode mode) {
     default: return "Wingflight: manual flight";
     }
 }
-void start(RE::PlayerCharacter* player, WingMatch match, bool restoring,bool glideOnly=false) {
+FlightStart start(RE::PlayerCharacter* player, WingMatch match, bool restoring,bool glideOnly=false) {
     // Recheck at entry: a provider may activate after input collection.
-    if(currentExternalFlight(player)!=ExternalFlightOwner::none){discardExternalFlightInput();return;}
+    if(freeClimbAttached()||currentExternalFlight(player)!=ExternalFlightOwner::none){discardExternalFlightInput();return FlightStart::blocked;}
     if(!flightLoadAllowed(config.tuning,player->IsOverEncumbered())){
-        if(!glideOnly)RE::SendHUDMessage::ShowHUDMessage("Wingflight: too encumbered to fly");
-        return;
+        if(!glideOnly)SKSE::log::debug("Flight blocked: player is overencumbered");
+        return FlightStart::blocked;
     }
     flightCollision.reset();
     if(!wings.prepareVisual(match).found){
-        SKSE::log::error("Flight blocked: original wing resources could not be bound by the runtime driver");
-        RE::SendHUDMessage::ShowHUDMessage("Wingflight: original wing animations unavailable; disable older Wingflight resource patches");return;
+        if(!restoring)SKSE::log::error("Flight blocked: original wing resources could not be bound by the runtime driver; disable older Wingflight resource patches");
+        return FlightStart::waitingForAssets;
     }
     bool graphValue{};
     if (!player->GetGraphVariableBool("Wingflight_IsFlying", graphValue)) {
-        SKSE::log::error("Flight blocked: BDI graph variable missing");
-        RE::SendHUDMessage::ShowHUDMessage("Wingflight: Behavior Data Injector variable missing"); return;
+        if(!restoring)SKSE::log::error("Flight blocked: BDI graph variable missing");
+        return FlightStart::waitingForAssets;
     }
     const auto controller = player->GetCharController();
-    if (!restoring && !glideOnly && !match.profile->continuousFlight && player->AsActorValueOwner()->GetActorValue(RE::ActorValue::kStamina) < config.tuning.flapCost) { return; }
+    if (!restoring && !glideOnly && !match.profile->continuousFlight && player->AsActorValueOwner()->GetActorValue(RE::ActorValue::kStamina) < config.tuning.flapCost) { return FlightStart::blocked; }
     const auto initialVelocity = velocity(controller);
     if (!std::isfinite(initialVelocity.x) || !std::isfinite(initialVelocity.y) || !std::isfinite(initialVelocity.z)) {
         SKSE::log::error("Flight blocked: invalid controller velocity x={} y={} z={} controller={:X}",
-            initialVelocity.x,initialVelocity.y,initialVelocity.z,reinterpret_cast<std::uintptr_t>(controller)); return;
+            initialVelocity.x,initialVelocity.y,initialVelocity.z,reinterpret_cast<std::uintptr_t>(controller)); return FlightStart::blocked;
     }
     airborneExitEvents.reset();
     bodyMotion.reset();jumpBoost.reset();flightBankTurn=0;
     ownedGravity.release();
     flightExitWings.reset();wings.resetGroundRecovery();
+    clearManeuvers();
     if(glideOnly)flight.beginGlide(initialVelocity,config.tuning);else flight.begin(initialVelocity, !restoring, config.tuning);
     // Keep the preview's displayed wing weights in the runtime driver. Its
     // entry blend will continue from them, rather than going back to folded.
@@ -552,7 +641,10 @@ void start(RE::PlayerCharacter* player, WingMatch match, bool restoring,bool gli
     flightLordBody=usesVampireLordBehavior(player);visualActorRoot=player->Get3D(false);
     lastCell = player->GetParentCell(); lastPosition = player->GetPosition();
     lastWorld = player->GetWorldspace(); lastInterior = lastCell && lastCell->IsInteriorCell();
-    wingMotion.reset(); if(!glideOnly&&!match.profile->continuousFlight)wingMotion.pulse(!restoring,false,config.tuning.flapCost); wingBlend.reset(glideOnly?0.0f:1.0f);fastBlend.reset(0); wingEntry.reset();
+    wingMotion.reset();
+    if(!glideOnly&&!match.profile->continuousFlight&&(!restoring||!flight.manualAirborne()))
+        wingMotion.pulse(!restoring,false,config.tuning.flapCost);
+    wingBlend.reset(glideOnly?0.0f:1.0f);fastBlend.reset(0);wingEntry.reset();sprintRhythm.reset();sprintStyleBlend.reset(0);
     blendTarget=true; blendTrace=0.8f; blendSample=0; blendMissingReported=false;
     wingRetry = ceilingTimer = visualMissing = graphMissing = 0; flightController = controller; visualEffect = match.effect;
     controllerSupport.reset(physicalSupported(controller));
@@ -569,7 +661,7 @@ void start(RE::PlayerCharacter* player, WingMatch match, bool restoring,bool gli
     flightFootIK.update(player,flight.flying());
     // JumpLandEnd can activate locomotion immediately during takeoff. Register
     // the owned character before that activation, including a sprint from ground.
-    prepareArmedSprintIdle(player,!glideOnly&&config.armedFlightIdle&&!usesVampireLordBehavior(player));
+    prepareArmedSprintIdle(player,!glideOnly&&!usesVampireLordBehavior(player),config.armedFlightIdle);
     prepareFlightPose(player,!glideOnly&&config.bodyTiming.enabled&&!usesVampireLordBehavior(player));
     // Enter the isolated wing state before the body exit can relay ground events.
     if (wings.send(match, match.profile->takeoff)) { lastEvent = match.profile->takeoff; }
@@ -604,8 +696,9 @@ void start(RE::PlayerCharacter* player, WingMatch match, bool restoring,bool gli
     bodyRetry = 0.25f;
     SKSE::log::debug("Flight body handoff {} accepted={} armedPoses={}",bodyEvent, bodyAccepted, config.poseWhenArmed&&!usesVampireLordBehavior(player));
     wingRetry = 0.20f; // Private graph blends into the raised-wing pose first.
-    if(!glideOnly)RE::SendHUDMessage::ShowHUDMessage(flight.continuousFlight()?"Wingflight: continuous flight":modeName(flight.mode()));
     SKSE::log::debug("Flight started adapter={} restored={} glideOnly={} runtime={} body={} wingBackend={} continuousFlight={}", lastProfile, restoring,glideOnly,runtimeName(),usesVampireLordBehavior(player)?"VampireLord":"Character",match.profile->animationless?"logical invisible":match.profile->continuousFlight?"provider loop":match.profile->nativeVampire?"skeletal":"effect ART",flight.continuousFlight());
+    resumeMode=-1;
+    return FlightStart::started;
 }
 // Returns true while native loading/transition code must retain control.
 // Save loading uses resetSession and never enters through this live-flight path.
@@ -617,7 +710,7 @@ bool sceneFlightHandoff(RE::PlayerCharacter* player,float delta){
     const bool providerBusy=worldTransitionInProgress&&worldTransitionInProgress->value>0;
     const bool requested=sceneLoadRequested.exchange(false);
     if((requested||changed||providerBusy)&&!sceneFlightPending){
-        sceneFlightPending=true;sceneFlightWait=0;flightCollision.reset();clearInput();
+        sceneFlightPending=true;sceneFlightWait=0;flightCollision.reset();clearInput();clearManeuvers();
         SKSE::log::debug("Flight scene handoff pending: loading={} worldChanged={} providerBusy={}",requested,changed,providerBusy);
     }
     if(!sceneFlightPending)return false;
@@ -702,6 +795,7 @@ void update(RE::PlayerCharacter* player, float delta) {
     // Inventory/camera-tween states may temporarily disable movement controls.
     // Suspend before applying the gameplay-control gate, preserving an airborne save.
     if (menuOpen()) {
+        flight.clearGestures();
         flightCollision.reset();
         clearInput();
         // Preserve the camera handoff position hold, but not a visual freeze
@@ -787,26 +881,34 @@ void update(RE::PlayerCharacter* player, float delta) {
     }
     if(wasActive&&(lastProfile!=match.profile->id||visualEffect!=match.effect||visualActorRoot!=player->Get3D(false))){
         SKSE::log::debug("Flight wing provider rebind: previous={} next={} body={} backend={}; saved ordinary mode preference retained",lastProfile,match.profile->id,usesVampireLordBehavior(player)?"VampireLord":"Character",match.profile->animationless?"logical invisible":match.profile->continuousFlight?"provider loop":match.profile->nativeVampire?"skeletal":"effect ART");
-        wings.clearVisual();lastEvent.clear();wingMotion.reset();if(!flight.glideOnly()&&!match.profile->continuousFlight)wingMotion.pulse(false);
-        wingBlend.reset();fastBlend.reset(0);wingEntry.reset();blendTarget=true;blendTrace=0.8f;blendSample=0;blendMissingReported=false;
+        clearManeuvers();wings.clearVisual();lastEvent.clear();wingMotion.reset();flight.resetPropulsion();
+        if(!flight.glideOnly()&&!match.profile->continuousFlight&&!flight.manualAirborne())wingMotion.pulse(false);
+        wingBlend.reset();fastBlend.reset(0);wingEntry.reset();sprintRhythm.reset();sprintStyleBlend.reset(0);blendTarget=true;blendTrace=0.8f;blendSample=0;blendMissingReported=false;
         visualEffect=match.effect;lastProfile=match.profile->id;visualActorRoot=player->Get3D(false);wingRetry=0;
     }
     wings.advanceVisual(dt);
     const bool exitFold=flightExitWings.update(dt,flight.active(),supported(controller));
     if(!heldWingGateInstalled()||!heldWingsEligible(match.profile)||exitFold)
         wings.updateGroundRecovery(match,dt,supported(controller),flight.active());
-    if (resumeMode >= 0) {
-        resumeWait += dt;
-        if (match.profile) {
-            if (!supported(controller) && (player->IsInMidair()
-                || controller->context.currentState == RE::hkpCharacterStateTypes::kInAir)) {
-                start(player, match, true); resumeMode = -1;
-            } else if (supported(controller)) { resumeMode = -1; }
+    if(resumeMode>=0){
+        resumeWait+=dt;
+        resumeRetry=std::max(0.f,resumeRetry-dt);
+        if(supported(controller)||!flightLoadAllowed(config.tuning,player->IsOverEncumbered()))resumeMode=-1;
+        else if(match.profile&&resumeRetry<=0&&(player->IsInMidair()||
+                controller->context.currentState==RE::hkpCharacterStateTypes::kInAir)){
+            const auto attempt=start(player,match,true);
+            if(attempt!=FlightStart::waitingForAssets)resumeMode=-1;
+            else if(retrySavedFlight(attempt,resumeWait))resumeRetry=.1f;
         }
-        if (resumeWait > 5.0f && resumeMode >= 0) { resumeMode = -1; SKSE::log::warn("Saved flight not resumed: wing/controller state unavailable"); }
+        if(resumeMode>=0&&resumeWait>=resumeWindow){
+            resumeMode=-1;
+            SKSE::log::warn("Saved flight not resumed: wing/controller/animation state unavailable");
+        }
     }
     auto controls = consumeInput();
+    setFlightPoseMovementInput(controls.forward!=0.f||controls.right!=0.f);
     const bool providerLoop=match.profile&&match.profile->continuousFlight;
+    if(providerLoop){wingManeuvers.reset();sprintBrake={};bodyAction={};}
     if(flight.flying()&&flight.continuousFlight()!=providerLoop) {
         flight.setContinuousFlight(providerLoop);
         if(!providerLoop)flight.restoreMode(preferredFlightMode);
@@ -819,16 +921,18 @@ void update(RE::PlayerCharacter* player, float delta) {
     controls.pitch=player->GetAngleX();
     if(const auto cam=RE::PlayerCamera::GetSingleton();cam&&cam->IsInThirdPerson())
         controls.pitch+=static_cast<RE::ThirdPersonState*>(cam->currentState.get())->freeRotation.y;
-    controls.pitch=std::clamp(controls.pitch,-1.50f,1.50f);
+    controls.pitch=std::clamp(controls.pitch,-sprint::pitchLimit,sprint::pitchLimit);
     // While holding a glide, physical support is authoritative. Body graph
     // transitions must not turn a held key into repeated exit/re-entry cycles.
     const bool airborne=(flight.glideOnly() || player->IsInMidair())&&!supported(controller);
-    if(controls.land){airInput.cancel(controls.up);}
+    if(controls.land){resumeMode=-1;airInput.cancel(controls.up);}
     const auto action=airInput.update(dt,controls.up,controls.jumpPressed,controls.jumpReleased,controls.airPress,
         airborne,flight.flying(),config.glideHoldSeconds);
     controls.glideHeld=action.glide && config.glideEnabled;
     controls.takeoff=action.takeoff;
-    if(groundJumpRequested.exchange(false)){jumpBoost.arm();if(config.controlJumpWingAnimations)jumpWingPreview.arm();}
+    if(groundJumpRequested.exchange(false)){
+        jumpBoost.arm();if(config.controlJumpWingAnimations)jumpWingPreview.arm();
+    }
     if(!flight.active()){
         auto native=velocity(controller);
         const float boosted=jumpBoost.sample(dt,match.profile!=nullptr,airborne,native.z,config.jumpHeightMultiplier);
@@ -888,7 +992,27 @@ void update(RE::PlayerCharacter* player, float delta) {
     // controls momentum; lift still requires real downstroke progress.
     const auto hoverPlayback=flight.flying()?wings.prepareVisual(match):WingPlayback{};
     const auto hoverTiming=config.hoverTiming.apply(match.profile->timing);
-    const bool nextFast=controls.sprint&&std::hypot(controls.right,controls.forward)>0.05f;
+    const auto stuntCamera=RE::PlayerCamera::GetSingleton();
+    const bool canStunt=flight.flying()&&!providerLoop&&match.profile->awuCompatibility&&hoverPlayback.steerable&&
+        !supported(controller)&&!flightLordBody&&stuntCamera&&stuntCamera->IsInThirdPerson()&&
+        !flightFacing.targetLocked()&&!armedSprintForbidden(player);
+    if(canStunt&&controls.up){
+        using namespace RE::literals;
+        if("bInvertYValues:Controls"_pref.value_or(false)){
+            controls.look.mouseUp*=-1;
+            controls.look.stickUp*=-1;
+        }
+    }
+    if(canStunt&&config.logSamples&&(controls.look.tap||(controls.up&&controls.pitch<-.64f&&
+        !flight.stunts().active()&&(controls.look.mouseUp!=0||controls.look.stickUp!=0)))){
+        SKSE::log::debug("Stunt look: tap={} yaw={:.3f} elevation={:.1f} mouseUp={:.1f} padUp={:.2f} spread={} moving={} sprint={}",
+            controls.look.tap,controls.yaw,-controls.pitch/stunt::degree,controls.look.mouseUp,controls.look.stickUp,
+            flight.manualGlide(),controls.forward,controls.sprint);
+    }
+    const bool priorStunt=flight.stunts().active();
+    const auto priorResult=flight.stunts().result();
+    const bool stunting=flight.routeStunt(controls,canStunt,observedVelocity,dt,config.tuning);
+    const bool nextFast=stunting||(controls.sprint&&std::hypot(controls.right,controls.forward)>0.05f);
     const bool cancelAutomatic=!flight.flying()||nextFast||flight.groundWingIdle(config.tuning);
     auto flightTuning=config.tuning;
     if(providerLoop)flightTuning.continuousRiseSpeed=match.profile->continuousRiseSpeed;
@@ -898,9 +1022,66 @@ void update(RE::PlayerCharacter* player, float delta) {
         wingMotion.automaticLead(hoverTiming,hoverPlayback.phase),hoverTiming.downstrokeSeconds,wingMotion.pending()>0,
         wingMotion.reservedCost(true,cancelAutomatic),wingMotion.reservedCost(false,cancelAutomatic)};
     observation.overencumbered=!config.tuning.allowOverencumberedFlight&&player->IsOverEncumbered();
+    observation.measuredVelocity=observedVelocity;
+    observation.manualWingStroke=wingMotion.hasManualStroke();
+    observation.wingQueueHasRoom=wingMotion.hasRoomForBeat();
+    observation.wingDown=wingMotion.stroke()==WingMotion::Stroke::down;
     if(flight.normalGroundHover())observation.groundDistance=groundDistanceBelow(controller,position);
     const bool fullFlightBeforeTick=flight.flying();
+    const float heading=player->GetAngleZ();
+    brake::Frame brakeNow;
+    bool fromClimb=false;
+    const bool wasSprintGliding=flight.sprintGliding(),wasManualGlide=flight.manualGlide(),wasDiving=flight.descendDive();
+    const bool steerableFlight=fullFlightBeforeTick && !observation.supported && !providerLoop &&
+        match.profile->awuCompatibility && hoverPlayback.steerable;
+    if(steerableFlight&&!stunting){
+        observation.sprintFold=sprintRhythm.foldProgress()*sprintStyleBlend.value();
+        const float sprintSpeed=flightTuning.speed*flightTuning.sprintSpeedMultiplier;
+        // A glider can point across its incoming velocity during a pull.
+        // Only a horizontal reversal should request the sprint brake.
+        const bool pitchCommand=nextFast&&!flight.glideSteering()&&!controls.down;
+        const float forward=controls.forward*(pitchCommand?std::cos(controls.pitch):1.f);
+        const auto brakeInput=steering::bodyInput(controls.right,forward,controls.yaw,heading,
+            observedVelocity.x,observedVelocity.y,sprintSpeed);
+        const float intentUp=pitchCommand?-controls.forward*std::sin(controls.pitch)/std::max(1.f,std::hypot(controls.right,controls.forward)):0.f;
+        const auto& ws=config.wingSteering;
+        const bool wasBraking=sprintBrake.running();
+        brakeNow=sprintBrake.update(ws.brakeSpeed,{ws.brakeImpulse,ws.settleImpulse,ws.brakeReboundSeconds,ws.brakeBodyDelay},ws.brakeLean,brakeInput,
+            flight.highSpeed(),observedVelocity.x,observedVelocity.y,sprintSpeed,dt,
+            hoverTiming.downstrokeSeconds,hoverTiming.upstrokeSeconds,match.profile->timing.downstrokeEnd,hoverPlayback.phase,
+            observedVelocity.z,intentUp,heading);
+        if(!wasBraking&&brakeNow.owns&&!nextFast&&flight.mode()==Mode::free){
+            fromClimb=wingMotion.beginSprintBrake();
+            observation.wingBusy=wingMotion.pending()>0;
+            observation.wingDown=wingMotion.stroke()==WingMotion::Stroke::down;
+        }
+        if(config.logSamples&&(wasBraking!=sprintBrake.running()||brakeNow.sound))
+            SKSE::log::debug("Sprint brake: running={} time={:.3f} speed={:.3f} path=({:.2f},{:.2f},{:.2f}) weight={:.2f} retarget={:.2f} beatSound={} velocityZ={:.3f}",
+                sprintBrake.running(),brakeNow.time,brakeNow.speed,brakeNow.dirX,brakeNow.dirY,brakeNow.dirZ,brakeNow.weight,brakeNow.retarget,brakeNow.sound,observedVelocity.z);
+    }else if(stunting)sprintBrake.stuntForward();
+    else sprintBrake={};
+    if(brakeNow.owns)flight.brakeTravel(brakeNow.dirX*brakeNow.speed,brakeNow.dirY*brakeNow.speed,brakeNow.dirZ*brakeNow.speed);
+    else flight.releaseTravel();
+    observation.wingbeatPropulsion=config.wingbeatPropulsion && steerableFlight && !brakeNow.owns;
+    const bool wasDescending=flight.automaticDescent();
+    const float incomingZ=flight.velocity().z;
     const auto result = flight.tick(dt, controls, observation, flightTuning);
+    const auto actionPose=flight.stunts().pose(heading);
+    if(config.logSamples&&(priorStunt!=stunting||priorResult!=flight.stunts().result()||(stunting&&sampleTimer>=.08f))){
+        const auto v=flight.velocity();
+        SKSE::log::debug("Flight stunt: clip={} progress={:.3f} weight={:.3f} pitch={:.1f} bank={:.1f} result={} speed={:.2f} vz={:.2f} gesture=({},{:.2f},{:.2f})",
+            static_cast<int>(actionPose.clip),actionPose.phase,actionPose.weight,actionPose.pitch,actionPose.bank,
+            static_cast<int>(flight.stunts().result()),std::hypot(v.x,v.y,v.z),v.z,controls.stuntInput.held,controls.stuntInput.side,controls.stuntInput.pull);
+    }
+    if(config.logSamples&&(wasSprintGliding!=flight.sprintGliding()||wasManualGlide!=flight.manualGlide()||wasDiving!=flight.descendDive())){
+        const auto v=flight.velocity();
+        SKSE::log::debug("Sprint glide: active={} pitch={:.1f} measured=({:.2f},{:.2f}) path=({:.2f},{:.2f}) beat={} height={:.2f} held={} descend={}",
+            flight.sprintGliding(),-controls.pitch/sprint::degreesToRadians,std::hypot(observedVelocity.x,observedVelocity.y),observedVelocity.z,
+            std::hypot(v.x,v.y),v.z,observation.manualWingStroke,observation.height,flight.manualGlide(),flight.descendDive());
+    }
+    if(config.logSamples&&wasDescending&&!controls.down&&flight.automaticHover()&&flight.mode()==Mode::free&&!flight.automaticDescent())
+        SKSE::log::debug("Descent released: sink={:.3f} gravity={:.3f} beatRate={:.3f} height={:.3f}",
+            -incomingZ,flightTuning.gravity,flight.releaseBeatRate(),observation.height);
     pay(player, result.cost);
     if (result.released) {
         airInput.cancel(controls.up);
@@ -910,20 +1091,26 @@ void update(RE::PlayerCharacter* player, float delta) {
     if (result.landed || result.aborted) { airInput.cancel(controls.up);finish(player, match,
         result.landed ? "ground contact" : observation.overencumbered ? "overencumbered" : "eligibility lost",
         false,fullFlightBeforeTick); return; }
-    if (previousMode != flight.mode()) {
-        if(controls.cycle && flight.flying()&&!flight.continuousFlight())preferredFlightMode=flight.mode();
+    if (controls.cycle && previousMode != flight.mode() && flight.flying() && !flight.continuousFlight()) {
+        preferredFlightMode=flight.mode();
         RE::SendHUDMessage::ShowHUDMessage(modeName(flight.mode()));
     }
-    const float heading=player->GetAngleZ();
     const float observedForward=observedVelocity.x*std::sin(heading)+observedVelocity.y*std::cos(heading);
     bool continuous = flight.automaticHover();
     const bool groundWingIdle=flight.groundWingIdle(config.tuning);
-    const bool nativeSprintLoop=vampire::largeSprintLoop(largeWingSprint(match.profile),flight.flying(),flight.highSpeed());
+    // Climbing sprint flight repeats the large wingbeat like the native large-wing loop:
+    // visual-only beats at the FreeFlight timing, no lift, cost or sprint bonus.
+    const bool sprintFlight=flight.flying()&&flight.highSpeed()&&!providerLoop;
+    const auto sprintPosture=sprintFlight?flight.sprintPosture():sprint::Posture::level;
+    const bool nativeLargeSprint=!flight.sprintGliding()&&vampire::largeSprintLoop(largeWingSprint(match.profile),flight.flying(),flight.highSpeed());
+    const bool nativeSprintLoop=nativeLargeSprint||sprintPosture==sprint::Posture::climb;
     const auto timing=(flight.automaticHover()||flight.normalGroundHover()||nativeSprintLoop)
         ?config.hoverTiming.apply(match.profile->timing):match.profile->timing;
-    const float bodyTurn=std::remainder(controls.yaw-heading,6.2831853f)+controls.right*0.5f;
-    auto playback=wings.prepareVisual(match);
+    const float bodyTurn=pose::bankInput(std::remainder(controls.yaw-heading,6.2831853f),controls.right,
+        usesDirectionalFlightBank());
+    auto playback=fullFlightBeforeTick?hoverPlayback:wings.prepareVisual(match);
     if(!playback.found){
+        flight.resetPropulsion();
         visualMissing+=dt;
         if(visualMissing>visualFailureGrace){finish(player,match,"selected wing animation resources unavailable");return;}
         return; // Keep flight momentum; retry the wing binding next frame.
@@ -935,7 +1122,7 @@ void update(RE::PlayerCharacter* player, float delta) {
         observedForward,config.tuning.speed,config.bodyTiming,flight.highSpeed());
     if(!providerLoop) {
     if(groundWingIdle)wingMotion.groundIdle();
-    wingMotion.setDescentGlide(false); // Full-flight descent now uses physical wingbeats.
+    wingMotion.setDescentGlide(false);
     wingMotion.setHover(continuous||groundWingIdle);
     if(nativeSprintLoop)wingMotion.setHover(true);
     if (canParkFlap(playback.graphWeight,playback.flapWeight,playback.active,playback.gliding)
@@ -953,22 +1140,33 @@ void update(RE::PlayerCharacter* player, float delta) {
         else wingMotion.pulse(true,flight.mode()==Mode::free&&!flight.highSpeed(),config.tuning.flapCost);
     }
     if(result.automaticFlapped){
-        wingMotion.automaticPulse(config.tuning.autoFlapCost);
-        if(config.logSamples)SKSE::log::debug("Automatic hover beat: baseZ={:.2f} heightZ={:.2f} nativeVz={:.3f} gravity={:.3f} impulse={:.3f} cost={:.2f}",
+        wingMotion.automaticPulse(config.tuning.autoFlapCost,flight.mode()==Mode::flap && flight.normalGroundHover(),result.raiseLimit);
+        if(fromClimb)wingMotion.alignBrakeLift(playback.phase,brake_keys::brakeStart);
+        if(config.logSamples)SKSE::log::debug("Automatic hover beat: baseZ={:.2f} heightZ={:.2f} nativeVz={:.3f} gravity={:.3f} impulseLimit={:.3f} cost={:.2f}",
             flight.hoverTarget()*RE::bhkWorld::GetWorldScaleInverse(),position.z,observedVelocity.z,config.tuning.gravity,config.tuning.autoFlapImpulse,config.tuning.autoFlapCost);
     }
     if (result.highSpeedEntryFlap) {
         SKSE::log::debug("High-speed entry Space-equivalent beat accepted: multiplier={:.3f} pendingStrokes={} reuseDownstroke={} phase={:.4f} raisedThreshold=0.70",flight.speedMultiplier(),wingMotion.pending(),reusedEntryDownstroke,playback.phase);
     }
+    if(!flight.movementEnabled())wingMotion.cancelMovement();
+    else if(result.movementBeat){
+        wingMotion.movementPulse(config.tuning.autoFlapCost);
+        if(config.logSamples)SKSE::log::debug("Movement beat: input=({:.2f},{:.2f}) phase={:.4f} redirect={} quick={} pending={}",
+            controls.right,controls.forward,playback.phase,observation.wingBusy,wingMotion.movementStroke(),wingMotion.pending());
+    }
     // A visual-only credit repeats the large stroke in native high-speed flight.
     // It supplies neither impulse nor stamina payment/extra speed. Space still
     // queues its normal physical/manual credit and sprint acceleration.
-    if((nativeSprintLoop||groundWingIdle)&&wingMotion.pending()==0)wingMotion.pulse(false);
+    const bool sprintStyled=sprintFlight&&match.profile->awuCompatibility&&playback.steerable;
+    const bool styledClimb=sprintStyled&&!nativeLargeSprint&&sprintPosture==sprint::Posture::climb;
+    wingMotion.sprintClimb(styledClimb,sprintStyled&&!nativeLargeSprint,
+        playback.phase,playback.flapWeight,timing.downstrokeEnd);
+    if((nativeSprintLoop||groundWingIdle)&&!styledClimb&&wingMotion.pending()==0)wingMotion.pulse(false);
     // Resetting a hidden sample clock must never block input or blend progress.
     wingMotion.update(dt, {playback.active, playback.gliding, playback.phase, playback.duration, flight.velocity().z,playback.flapWeight,playback.frequency,
-            flight.automaticRecoverySeconds(timing.upstrokeSeconds,timing.downstrokeSeconds,config.tuning),flight.highSpeed(),config.highSpeedFlapHoldSeconds,.50f},
+            flight.automaticRecoverySeconds(timing.upstrokeSeconds,timing.downstrokeSeconds,config.tuning),flight.highSpeed(),flight.sprintGliding()?0.f:config.highSpeedFlapHoldSeconds,.5f,flight.releaseBeatRate(),flight.manualAirborne()},
         continuous||nativeSprintLoop||groundWingIdle, timing);
-    wings.updatePowerSound(match,playback);
+    const bool powerSound=!flight.manualAirborne()||wingMotion.hasManualStroke()||wingMotion.liftFraction()>0;
     const auto charge=wingMotion.charge();
     if(charge.due){
         const float stamina=player->AsActorValueOwner()->GetActorValue(RE::ActorValue::kStamina);
@@ -976,15 +1174,23 @@ void update(RE::PlayerCharacter* player, float delta) {
         const bool paid=charge.cost<=0||(std::isfinite(stamina)&&stamina>=charge.cost);
         if(paid)pay(player,charge.cost);
         wingMotion.settleCharge(paid);
+        if(config.logSamples && charge.fromRaisedRest)
+            SKSE::log::debug("Manual rest to ground downstroke: phase={:.4f} weight={:.3f} paid={}",playback.phase,playback.flapWeight,paid);
         if(!paid&&charge.kind==WingMotion::Credit::automatic){
             flight.rejectAutomaticStroke(config.tuning);continuous=flight.automaticHover();wingMotion.setHover(continuous);
-            RE::SendHUDMessage::ShowHUDMessage(modeName(flight.mode()));
         }
         if(config.logSamples&&(charge.cost>0||!paid))SKSE::log::debug("Downstroke stamina: type={} phase={:.4f} cost={:.2f} paid={} staminaBefore={:.2f}",
             charge.kind==WingMotion::Credit::automatic?"automatic":"manual",playback.phase,charge.cost,paid,stamina);
     }
     flight.applyWingLift(wingMotion.liftFraction(),wingMotion.liftStartsStroke(),config.tuning);
-    flight.applyWingLift(wingMotion.automaticLiftFraction(),wingMotion.automaticLiftStartsStroke(),config.tuning,true);
+    const float beforeAutomatic=flight.velocity().z;
+    flight.applyAutomaticWingLift(wingMotion,timing,flightTuning);
+    if(config.logSamples && (flight.movementEnabled()||brakeNow.owns) && wingMotion.automaticLiftStartsStroke())
+        SKSE::log::debug("Automatic support begins: quick={} offset={:.3f} vz={:.3f} fraction={:.4f} appliedVz={:.4f}",
+            wingMotion.movementStroke(),flight.hoverExcursion(),beforeAutomatic,wingMotion.automaticLiftFraction(),
+            flight.velocity().z-beforeAutomatic);
+    // Both axes use the same paid animation sample. Never count an input request as thrust.
+    flight.applyWingPropulsion(wingMotion,flightTuning);
     if (!continuous && wingMotion.liftStartsStroke() && config.logSamples) {
         SKSE::log::debug("Wing lift begins: phase={:.4f} visible={:.4f} fraction={:.4f} velocityZ={:.3f}",
             playback.phase,playback.flapWeight,wingMotion.liftFraction(),flight.velocity().z);
@@ -992,7 +1198,7 @@ void update(RE::PlayerCharacter* player, float delta) {
     wingEntry.update(dt,playback.active && playback.gliding && playback.spreadActive,std::min(match.profile->timing.expandSeconds,0.40f));
     const bool parkedGlide=!wingMotion.wantsFlap() && wingBlend.value()==0;
     const float flapPlaybackRate=wingMotion.rate()*(groundWingIdle?wingMotion.groundIdleRateMultiplier(config.tuning.groundWingIdleSpeedPercent)
-        :wingMotion.hasManualStroke()?1.f:flight.descentBeatRate(config.tuning,timing.upstrokeSeconds,timing.downstrokeSeconds));
+        :(wingMotion.hasManualStroke()||wingMotion.movementStroke())?1.f:flight.descentBeatRate(config.tuning,timing.upstrokeSeconds,timing.downstrokeSeconds));
     wings.setFlapRate((parkedGlide || !wingEntry.complete())?0.01f:flapPlaybackRate);
     const bool wantsFlap=!flight.glideOnly()&&(continuous || nativeSprintLoop || groundWingIdle || wingMotion.wantsFlap());
 
@@ -1003,14 +1209,88 @@ void update(RE::PlayerCharacter* player, float delta) {
     // The two private Gamebryo generators remain active. Only their shared
     // percentage changes, including when Space reverses an unfinished blend.
     if (playback.active || playback.gliding) {
-        wingBlend.update(dt,wantsFlap,wantsFlap?match.profile->timing.toFlapSeconds*wingMotion.raiseRatio(match.profile->timing):match.profile->timing.toGlideSeconds);
+        const auto& adapter=match.profile->timing;
+        const float configured=wantsFlap?adapter.toFlapSeconds*wingMotion.raiseRatio(adapter):adapter.toGlideSeconds;
+        const float response=sprintStyled&&!nativeLargeSprint&&!wingMotion.hasManualStroke()
+            ?sprintRhythm.powerResponse(configured,wantsFlap,styledClimb):configured;
+        wingBlend.update(dt,wingMotion.flapBlendTarget(wantsFlap),response);
     }
     // Incoming graph percentages can lead the displayed Ni contribution.
     // Use real visibility to avoid consuming the open pose while obscured.
     wings.updateGlideRate(bodyMotion.glideSpeed(),config.bodyTiming.glideSpeed);
     fastBlend.update(dt,flight.highSpeed(),0.50f);
-    wings.updatePowerPitch(config.powerStrokeWingPitch*fastBlend.value());
-    const bool blendWritten=wings.setBlend(match,wingBlend.value(),wingEntry.value(),fastBlend.value());
+    // Level: small wingbeats; dive: the glide, folding by angle (AWU runtime wings only).
+    const auto sprintWings=sprintRhythm.update(config.tuning.sprint,dt,sprintStyled,sprintPosture,flight.sprintElevation(),
+        playback.glidePhase,match.profile->timing.glideEntryPhase,playback.glideWeight,playback.glideFrequency,flight.descendDive());
+    sprintStyleBlend.update(dt,sprintStyled?1.f:0.f,0.50f);
+    auto wingPose=actionPose;
+    if(wingPose.clip==stunt::Clip::roll){
+        // Roll from the existing dive fold back to the same underlying
+        // fold. Skip the clip's spread preparations in a tucked dive.
+        const float folded=stunt::smooth(sprintWings.fold/.75f);
+        wingPose.phase=std::lerp(wingPose.phase,std::clamp(wingPose.phase,.405f,.605f),folded);
+    }
+    if(steerableFlight&&flight.flying()&&!flightLordBody){
+        updateFlightEffects(player,wings,dt,flightTuning.speed*flightTuning.sprintSpeedMultiplier,
+            observedVelocity.x,observedVelocity.y,observedVelocity.z,sprintWings.fold,
+            sprintWings.gliding&&!brakeNow.ownsBody()?sprintWings.glide*(1-wingBlend.value())*(1-wingPose.weight):0.f,
+            config.logSamples);
+    }else{
+        wings.updateAirflow(0,0,0,0,0);
+        resetFlightEffects();
+    }
+    wings.setStuntWings(wingPose);
+    wings.updateSprintStyle(std::min(sprintStyleBlend.value(),fastBlend.value()),sprintWings.fold,
+        std::clamp(config.tuning.sprint.glideFlutterPercent,0.f,100.f)/100);
+    // The climb loop shows the large wingbeat as authored, without the high-speed counter-pitch.
+    wings.updatePowerPitch(config.powerStrokeWingPitch*fastBlend.value()*(1-sprintWings.climb));
+    if(config.logSamples&&sprintStyled&&(sprintPosture!=loggedSprintPosture||sprintWings.gliding!=loggedSprintGlide)){
+        loggedSprintPosture=sprintPosture;loggedSprintGlide=sprintWings.gliding;
+        SKSE::log::debug("Sprint wings: posture={} elevation={:.1f} gliding={} glide={:.2f} fold={:.3f} diveBoost={:.3f} speedMultiplier={:.3f} fastPhase={:.3f} powerPhase={:.3f} weights={:.3f}/{:.3f}/{:.3f}",
+            sprintPosture==sprint::Posture::openGlide?"open":sprintPosture==sprint::Posture::climb?"climb":sprintPosture==sprint::Posture::dive?"dive":"level",flight.sprintElevation(),
+            sprintWings.gliding,sprintWings.glide,sprintWings.fold,flight.diveBoost(),flight.speedMultiplier(),playback.glidePhase,
+            playback.phase,playback.flapWeight,playback.glideWeight,playback.spreadWeight);
+    }
+    travelInput={};
+    if(match.profile->awuCompatibility&&!providerLoop&&playback.steerable){
+        const float planarForward=controls.forward*(flight.highSpeed()&&!flight.sprintGliding()?std::cos(controls.pitch):1.f);
+        const float speed=flightTuning.speed*flight.horizontalMultiplier(controls.sprint,flightTuning);
+        const auto steeringInput=flight.flying()?steering::bodyInput(controls.right,planarForward,controls.yaw,heading,
+            observedVelocity.x,observedVelocity.y,speed):steering::Input{};
+        if(flight.movementEnabled()&&!brakeNow.ownsBody())
+            travelInput={steeringInput.intent.right,steeringInput.intent.forward,flightTuning.speed};
+        steering::ManeuverPose maneuver;
+        if(flight.flying()){
+            const float turn=controls.forward>.05f?std::clamp(std::remainder(controls.yaw-heading,6.2831853f)*3.f,-1.f,1.f):0.f;
+            maneuver=wingManeuvers.updateFlight(config.wingSteering,steeringInput,turn,dt,playback.phase,
+                playback.glidePhase,playback.flapWeight,playback.glideWeight,timing.downstrokeEnd,
+                wingMotion.movementStroke() && flight.movementEnabled(),
+                flight.descentSpread(wingMotion,flightTuning));
+            // The sprint brake owns the body pose and the hover clip's render phase at the handoff.
+            if(brakeNow.ownsBody())maneuver.body=brakeNow.body;
+            if(brakeNow.powerPhase>=0)maneuver.powerPhaseOverride=brakeNow.powerPhase;
+            else if(brakeNow.powerOffset!=0)maneuver.powerPhaseOffset=brakeNow.powerOffset;
+        }else wingManeuvers.reset();
+        bodyAction=maneuver.body;
+        wings.steer(config.wingSteering,steeringInput,dt,timing.downstrokeEnd,maneuver);
+    }else{wingManeuvers.reset();bodyAction={};}
+    wings.updateBrakePose(brakeNow.showing()?brakeNow.time:-1.f,brakeNow.weight,brakeNow.retarget,brakeNow.basePhase);
+    if(config.logSamples){
+        if(sprintBrake.running()||brakeNow.weight>0)brakeTraceSeconds=1.5f;
+        if(brakeTraceSeconds>0){
+            brakeTraceSeconds-=dt;
+            auto root=player->Get3D();
+            const auto hub=bodyRelative(root,"NPC Hub01"),tip=bodyRelative(root,"NPC LFinger22"),arm=bodyRelative(root,"NPC LUpArm1");
+            const float render=brakeNow.powerPhase>=0?brakeNow.powerPhase:playback.phase+brakeNow.powerOffset-std::floor(playback.phase+brakeNow.powerOffset);
+            SKSE::log::debug("Brake handoff trace: t={:.3f} running={} speed={:.2f} cmdZ={:.2f} w={:.2f} bodyHold={:.2f} bodyHover={:.2f} bodyBrake={:.2f} clip={:.2f} render={:.3f} live={:.3f} offset={:.3f} hub=({:.1f},{:.1f},{:.1f}) arm=({:.1f},{:.1f},{:.1f}) tip=({:.1f},{:.1f},{:.1f}) tipStep={:.2f}",
+                brakeNow.time,sprintBrake.running(),brakeNow.speed,flight.velocity().z,brakeNow.weight,brakeNow.body.hold,brakeNow.body.hover,brakeNow.body.brake,brakeNow.body.clip,render,playback.phase,brakeNow.powerOffset,
+                hub.x,hub.y,hub.z,arm.x,arm.y,arm.z,tip.x,tip.y,tip.z,tip.GetDistance(brakeTraceTip));
+            brakeTraceTip=tip;
+        }
+    }
+    if(brakeNow.sound)wings.playBrakeBeat(match);
+    wings.updatePowerSound(match,playback,powerSound,actionPose.weight>.38f||brakeNow.weight>.5f||(brakeNow.owns&&brakeNow.time<brake::entrySeconds));
+    const bool blendWritten=wings.setBlend(match,wingBlend.value(),wingEntry.value(),fastBlend.value()*(1-sprintWings.glide));
     if (!blendWritten && !blendMissingReported) {
         SKSE::log::warn("Runtime wing command unavailable; inspect original provider/model binding");
         blendMissingReported=true;
@@ -1023,7 +1303,7 @@ void update(RE::PlayerCharacter* player, float delta) {
                 wingBlend.value(),wingEntry.value(),playback.graphWeight,playback.flapWeight,playback.glideWeight,playback.spreadWeight,playback.otherWeight,
                 playback.active,playback.gliding,playback.phase,playback.frequency,blendWritten,playback.activeSequence);
             SKSE::log::debug("Wing fast-flap phase={:.4f} configuredEntry={:.4f} rate={:.4f} hover={}",playback.glidePhase,match.profile->timing.glideEntryPhase,playback.glideFrequency,continuous);
-            if(match.profile->nativeVampire)SKSE::log::debug("Native Vampire Lord animation: largeSprintLoop={} flutterPhase={:.3f} flutterRate={:.3f} flutterWeight={:.3f}",nativeSprintLoop,playback.spreadPhase,playback.spreadFrequency,playback.spreadWeight);
+            if(match.profile->nativeVampire)SKSE::log::debug("Native Vampire Lord animation: largeSprintLoop={} flutterPhase={:.3f} flutterRate={:.3f} flutterWeight={:.3f}",nativeLargeSprint,playback.spreadPhase,playback.spreadFrequency,playback.spreadWeight);
         }
     }
     const auto& event = continuous ? match.profile->hover : wingMotion.wantsFlap() ? match.profile->flap : match.profile->glide;
@@ -1055,14 +1335,19 @@ void update(RE::PlayerCharacter* player, float delta) {
         target=flight.limitGlideVelocity(observedVelocity);
     }
     const bool armed=player->AsActorState()->IsWeaponDrawn();
-    const float requestedForward=controls.forward*(flight.highSpeed()?std::cos(controls.pitch):1.0f);
+    const float requestedForward=controls.forward*(flight.highSpeed()&&!flight.sprintGliding()?std::cos(controls.pitch):1.0f);
     const float requestedHorizontal=std::hypot(controls.right,requestedForward)*config.tuning.speed*
         flight.horizontalMultiplier(controls.sprint,config.tuning);
-    const bool forwardFlight=wantsFlightFacing(true,flight.flying(),controls.forward,
-        requestedHorizontal,armed,player->IsAttacking(),player->IsBlocking());
+    const bool canFace=wantsFlightFacing(flight.flying(),armed,player->IsAttacking(),player->IsBlocking());
+    const bool forwardFlight=canFace && controls.forward>0.05f && requestedHorizontal>0.1f;
     flightBankTurn=forwardFlight && (armed || bodyMotion.forward()) && !flightFacing.targetLocked()?bodyTurn:0;
-    const bool followFlight=config.faceFlight && forwardFlight;
-    flightFacing.update(player,followFlight,requestedFlightYaw(controls.yaw,controls.right,requestedForward),dt,config.tuning.turnResponse);
+    auto facing=flightFacingRequest(config.faceFlight && canFace,config.controlFlightFacing,forwardFlight,
+        controls.right,controls.forward,requestedForward,controls.yaw);
+    if(flight.stunts().ownsPath()||flight.stunts().brakeTurn()){
+        flightBankTurn=0;
+        if(config.faceFlight&&canFace)facing={FlightFacingMode::follow,flight.stunts().yaw()};
+    }
+    flightFacing.update(player,facing,dt,config.tuning.turnResponse);
     clearFall(controller);
     if(flight.flying())controller->context.currentState = RE::hkpCharacterStateTypes::kInAir;
     if(flight.flying())ownedGravity.apply(controller);else ownedGravity.release();
@@ -1097,6 +1382,13 @@ void update(RE::PlayerCharacter* player, float delta) {
 }
 struct PlayerUpdate {
     static void thunk(RE::PlayerCharacter* actor, float delta) {
+        if(yieldToFreeClimb(actor,0)){
+            original(actor,delta);
+            yieldToFreeClimb(actor,delta);
+            updateActorFlightLeader(actor,delta,false,menuOpen()||!ready||!loaded,
+                std::numeric_limits<float>::quiet_NaN(),false);
+            return;
+        }
         if(ready&&loaded&&actorGraphSafe(actor)){
             refreshVampireContext(actor);
             updateWingAppearance(actor,wings.find(actor,true,true),config.wingAppearance,flight.active(),worldPaused()?0:delta);
@@ -1113,11 +1405,14 @@ struct PlayerUpdate {
         // Rebind before any pose/audio gate can observe an initial support flag.
         if(ready&&loaded&&flight.active()&&actorGraphSafe(actor))
             if(const auto live=actor->GetCharController();live&&live!=flightController)adoptFlightController(live);
+        // Reuse only the normal pre-update lookup. Appearance has different eligibility,
+        // and the native update can replace effects or rebuild the actor.
+        WingMatch beforeNative{};
         if(ready&&loaded&&actorGraphSafe(actor)&&actor->GetCharController()
             &&(flight.active()||currentExternalFlight(actor)==ExternalFlightOwner::none)){
-            const auto match=wings.find(actor,flight.active());
+            beforeNative=wings.find(actor,flight.active());
             const auto controller=actor->GetCharController();
-            updateHeldWings(match,delta,jumpHeld(),!supported(controller),flight.flying(),flight.glideOnly(),menuOpen(),config.glideHoldSeconds,
+            updateHeldWings(beforeNative,delta,jumpHeld(),!supported(controller),flight.flying(),flight.glideOnly(),menuOpen(),config.glideHoldSeconds,
                 config.controlJumpWingAnimations,groundJumpRequested.load()||jumpWingPreview.pending(),config.foldWingsWhileSneaking);
         }else resetHeldWings();
         if(ready&&loaded&&actorGraphSafe(actor))
@@ -1139,7 +1434,7 @@ struct PlayerUpdate {
             if (!actorGraphSafe(actor) || !actor->GetCharController() || actor->GetCharController() != flightController) {
                 finish(actor, {}, (unsafeActorReason(actor)+" before native update").c_str());
             } else if (usable(actor) && actor->GetRace() && actor->GetRace()->GetFormID() == flightRace) {
-                const auto match = wings.find(actor,flight.active());
+                const auto& match = beforeNative;
                 if (match.profile) {
                     const auto controller = actor->GetCharController();
                     clearFall(controller);
@@ -1162,16 +1457,30 @@ struct PlayerUpdate {
                 }
             }
         }
-        prepareArmedSprintIdle(actor,ready&&loaded&&config.armedFlightIdle&&flight.flying()&&!usesVampireLordBehavior(actor));
-        prepareFlightPose(actor,ready&&loaded&&config.bodyTiming.enabled&&flight.flying()&&!usesVampireLordBehavior(actor));
+        prepareArmedSprintIdle(actor,ready&&loaded&&flight.flying()&&!usesVampireLordBehavior(actor),config.armedFlightIdle);
+        const auto controllerBeforeNative=actorGraphSafe(actor)?actor->GetCharController():nullptr;
+        const bool directionTravel=config.controlFlightFacing&&flight.flying()&&controllerBeforeNative&&controllerBeforeNative==flightController;
+        const auto travel=directionTravel?velocity(controllerBeforeNative):Vec3{};
+        setStuntBody(ready&&loaded&&flight.flying()?flight.stunts().pose(actor->GetAngleZ()):stunt::Pose{});
+        prepareFlightPose(actor,ready&&loaded&&config.bodyTiming.enabled&&flight.flying()&&!usesVampireLordBehavior(actor),
+            delta,travel.x,travel.y,flight.highSpeed(),directionTravel,bodyAction,
+            flight.movementEnabled()&&config.wingbeatPropulsion?travelInput:pose::TravelInput{});
         const auto flightVelocity=flight.velocity();
-        prepareLowerBody(actor,ready&&loaded&&flight.flying(),delta,flight.highSpeed(),flightBankTurn,
+        // The sprint brake starts from the sprint posture: keep its path pitch and armed lean
+        // for the same moment the body pose is held for either character model.
+        const bool sprintPitch=bodyAction.sprintPitch&&actorGraphSafe(actor)&&
+            (actor->AsActorState()->IsWeaponDrawn()||actor->GetActorBase());
+        prepareLowerBody(actor,ready&&loaded&&flight.flying(),delta,flight.highSpeed()||sprintPitch,flightBankTurn,
             legs::flightPathPitch(flightVelocity.x,flightVelocity.y,flightVelocity.z),
             {{flightVelocity.x,flightVelocity.y,flightVelocity.z},config.tuning.gravity});
-        const auto controllerBeforeNative=actorGraphSafe(actor)?actor->GetCharController():nullptr;
         flightFootIK.update(actor,ready&&loaded&&flight.flying()&&actorGraphSafe(actor)
             &&controllerBeforeNative&&controllerBeforeNative==flightController);
         original(actor, delta);
+        if(yieldToFreeClimb(actor,delta)){
+            updateActorFlightLeader(actor,delta,false,menuOpen()||!ready||!loaded,
+                std::numeric_limits<float>::quiet_NaN(),false);
+            return;
+        }
         const bool driven=nativeBatAnimationDriven(actor);
         const bool yielding=nativeBatTravel.afterNative(driven);
         pauseVampireWingOverlay(yielding);
@@ -1247,6 +1556,9 @@ struct PlayerGraphFilter {
         if (!player) { SKSE::log::error("Player graph guard unavailable: no player"); return; }
         const auto holder = static_cast<RE::IAnimationGraphManagerHolder*>(player);
         REL::Relocation<std::uintptr_t> table{*reinterpret_cast<std::uintptr_t*>(holder)};
+        if(!runtime::checkedSlot(table.address(),1,thunk)){
+            SKSE::log::error("Player graph events unavailable: invalid or recursive callback");return;
+        }
         original = table.write_vfunc(1, thunk);
     }
 };
@@ -1301,10 +1613,14 @@ struct ArmedIdleChannels {
     static inline std::atomic_uint samples{};
     static inline REL::Relocation<decltype(thunk)> original;
     static void install(){
-        if(!config.armedFlightIdle&&!config.disableSprintWhenArmed&&!config.bodyTiming.enabled)return;
+        // DisableSprintWhenArmed can be switched on after startup.
         const auto player=RE::PlayerCharacter::GetSingleton();if(!player)return;
         const auto functor=player->AsIPostAnimationChannelUpdateFunctor();
+        if(!functor)return;
         REL::Relocation<std::uintptr_t> table{*reinterpret_cast<std::uintptr_t*>(functor)};
+        if(!runtime::checkedSlot(table.address(),1,thunk)){
+            SKSE::log::error("Player animation channels unavailable: invalid or recursive callback");return;
+        }
         original=table.write_vfunc(1,thunk);
         SKSE::log::info("Armed flight idle installed at post-channel/pre-evaluation callback; native movement and sprint remain authoritative");
     }
@@ -1333,12 +1649,16 @@ struct PlayerFootstepFilter {
         const auto player=RE::PlayerCharacter::GetSingleton();if(!player)return;
         const auto sink=static_cast<Sink*>(player);
         REL::Relocation<std::uintptr_t> table{*reinterpret_cast<std::uintptr_t*>(sink)};
+        if(!runtime::checkedSlot(table.address(),1,thunk)){
+            SKSE::log::error("Player footstep events unavailable: invalid or recursive callback");return;
+        }
         original=table.write_vfunc(1,thunk);
         SKSE::log::info("Player footstep event filter installed; flight foot tags/direct foot sounds, including retained ground contact; normal ground movement bypasses");
     }
 };
 struct JumpFilter {
     static bool thunk(RE::JumpHandler* handler, RE::InputEvent* event) {
+        if(freeClimbAttached())return original(handler,event);
         if (ready && loaded && !worldPaused() && event) {
             const auto button = event->AsButtonEvent();
             if (button && std::string_view(button->QUserEvent().c_str()) == "Jump") {
@@ -1389,14 +1709,12 @@ struct JumpFilter {
 };
 struct SneakFilter {
     static bool thunk(RE::SneakHandler* handler, RE::InputEvent* event) {
+        if(freeClimbAttached())return original(handler,event);
         if (flight.active() && !worldPaused() && event) {
             if (const auto button = event->AsButtonEvent()) {
-                const auto id = button->device==RE::INPUT_DEVICE::kGamepad
-                    ?canonicalGamepadButton(button->GetIDCode()):button->GetIDCode();
-                if ((button->device == RE::INPUT_DEVICE::kKeyboard
-                        && ((config.descendKey != 0 && id == config.descendKey) || (config.landKey != 0 && id == config.landKey)))
-                    || (button->device == RE::INPUT_DEVICE::kGamepad
-                        && ((config.padDescend != 0 && id == config.padDescend) || (config.padLand != 0 && id == config.padLand)))) { return false; }
+                const auto binding = flightButton(button->GetDevice(), button->GetIDCode());
+                if (binding.matches(config.descendKey, config.padDescend) || binding.matches(config.landKey, config.padLand) ||
+                    (flight.flying()&&binding.matches(config.stuntKey,config.padStunt))) return false;
             }
         }
         const bool accepted=original(handler,event);
@@ -1421,9 +1739,11 @@ void save(SKSE::SerializationInterface* serialization) {
 }
 void load(SKSE::SerializationInterface* serialization) {
     const auto state=readFlightSave(*serialization);
-    resumeMode=state.resumeMode;resumeWait=0;preferredFlightMode=state.preferredMode;
+    resumeMode=state.resumeMode;resumeWait=resumeRetry=0;preferredFlightMode=state.preferredMode;
 }
 void resetSession() {
+    clearManeuvers();
+    freeClimbOwnsPlayer=false;gravityBeforeFreeClimb.reset();freeClimbController.reset();
     resetWingAppearance();
     sceneLoadRequested=false;sceneLoading=false;sceneFlightPending=false;sceneFlightWait=0;
     resetWingModelCache();
@@ -1442,7 +1762,7 @@ void resetSession() {
     armedSprintLatch.reset();
     resetLowerBody();
     setGlideClipGuard(nullptr,false);
-    prepareArmedSprintIdle(nullptr,false);
+    prepareArmedSprintIdle(nullptr,false,false);
     prepareFlightPose(nullptr,false);
     flightFootIK.release();
     managedAirAnimation = false; wings.clearVisual(); bodyRetry = 0;
@@ -1472,17 +1792,24 @@ void message(SKSE::MessagingInterface::Message* message) {
             const auto controls=RE::ControlMap::GetSingleton();
             const auto events=RE::UserEvents::GetSingleton();
             if(controls&&events) {
-                const auto jump=controls->GetMappedKey(events->jump,RE::INPUT_DEVICE::kKeyboard);
-                const auto sprint=controls->GetMappedKey(events->sprint,RE::INPUT_DEVICE::kKeyboard);
-                for(const auto key:{candidate.modeKey,candidate.landKey,candidate.descendKey})
-                    if(key!=0&&(key==jump||key==sprint||key==1))
-                        return "Mode, Exit Flight and Descend cannot use Jump, Sprint or Escape.";
+                for (const auto device : {RE::INPUT_DEVICE::kKeyboard, RE::INPUT_DEVICE::kMouse}) {
+                    const auto jump = keyboardMouseCode(device, controls->GetMappedKey(events->jump, device));
+                    const auto sprint = keyboardMouseCode(device, controls->GetMappedKey(events->sprint, device));
+                    for (const auto key : {candidate.modeKey, candidate.landKey, candidate.descendKey, candidate.stuntKey})
+                        if (key != 0 && (key == jump || key == sprint || key == 1))
+                            return "Flight bindings cannot use Jump, Sprint or Escape.";
+                    for(const auto& event:{events->forward,events->back,events->strafeLeft,events->strafeRight}){
+                        const auto mapped=controls->GetMappedKey(event,device);
+                        if(mapped!=0xFF&&candidate.stuntKey&&candidate.stuntKey==keyboardMouseCode(device,mapped))
+                            return "The Stunt modifier cannot use a movement key.";
+                    }
+                }
                 for(const auto& event:{events->jump,events->sprint,events->pause,events->tweenMenu}) {
                     const auto mapped=controls->GetMappedKey(event,RE::INPUT_DEVICE::kGamepad);
                     if(mapped==0xFF||mapped==0xFFFFFFFF)continue;
                     const auto button=canonicalGamepadButton(mapped);
-                    for(const auto code:{candidate.padMode,candidate.padLand,candidate.padDescend})
-                        if(code!=0&&code==button)return "Gamepad Mode, Exit Flight and Descend cannot use Jump, Sprint, Pause or Tween Menu.";
+                    for(const auto code:{candidate.padMode,candidate.padLand,candidate.padDescend,candidate.padStunt})
+                        if(code!=0&&code==button)return "Gamepad flight bindings cannot use Jump, Sprint, Pause or Tween Menu.";
                 }
             }
             const auto inverseScale=RE::bhkWorld::GetWorldScaleInverse();
@@ -1490,7 +1817,15 @@ void message(SKSE::MessagingInterface::Message* message) {
             // The menu only submits a snapshot. Persistence and the complete
             // configuration commit run together on the SKSE game task thread.
             saveUserSettings(candidate);
+            if(config.stuntKey!=candidate.stuntKey||config.padStunt!=candidate.padStunt){
+                std::lock_guard lock(inputMutex);
+                input.look={};flight.clearGestures();
+            }
+            if(config.wingbeatPropulsion!=candidate.wingbeatPropulsion || config.tuning.speed!=candidate.tuning.speed ||
+               config.tuning.lift!=candidate.tuning.lift || config.tuning.autoFlapImpulse!=candidate.tuning.autoFlapImpulse ||
+               config.tuning.gravity!=candidate.tuning.gravity)flight.resetPropulsion();
             applyLiveSettings(config,candidate,inverseScale);
+            SKSE::log::info("Wingbeat propulsion applied: enabled={}",config.wingbeatPropulsion);
             logging::configure(config.logSamples);
             if(!config.controlJumpWingAnimations){
                 jumpWingPreview.reset();
@@ -1521,22 +1856,32 @@ void message(SKSE::MessagingInterface::Message* message) {
         SKSE::log::info("External flight input guard revision=external-flight-input-1: FlightFramework present={} (FlightFramework_IsFlying); Flying Mod state available={} (P1FlyingRing.esp:00285A); installed but inactive providers do not block Wingflight",
             externalFrameworkPresent,externalFlyingToggle!=nullptr);
         flightFacing.initialize();
+        if(const auto freeClimb=GetModuleHandleW(L"FreeClimb.dll")){
+            freeClimbState=RE::TESDataHandler::GetSingleton()->LookupForm<RE::TESGlobal>(0x800,"FreeClimb.esp");
+            SKSE::log::info("FreeClimb wall handoff: {}",freeClimbState?"ready (FC_AnimationState)":"FC_AnimationState unavailable");
+            if(freeClimbState)flightFacing.enableFreeClimbHandoff(freeClimb);
+        }
+        REL::Relocation<std::uintptr_t> table{RE::VTABLE_PlayerCharacter[0]};
+        REL::Relocation<std::uintptr_t> jump{RE::VTABLE_JumpHandler[0]};
+        REL::Relocation<std::uintptr_t> sneak{RE::VTABLE_SneakHandler[0]};
+        if(!runtime::checkedSlot(table.address(),0xAD,PlayerUpdate::thunk)||
+           !runtime::checkedSlot(jump.address(),1,JumpFilter::thunk)||
+           !runtime::checkedSlot(sneak.address(),1,SneakFilter::thunk)){
+            SKSE::log::error("Player flight unavailable: invalid or recursive update/jump/sneak callback");break;
+        }
         installSprintFallGuard(ownedSprintFallCheck);
         initializeAWUCompatibility(config.awuCompatibility);
         wings.resolve(config);
         initializeFlightAudio(config.muteFlightSprintBreath);
         RE::BSInputDeviceManager::GetSingleton()->AddEventSink(&inputEvents);
         RE::UI::GetSingleton()->AddEventSink(&flightMenuEvents);
-        REL::Relocation<std::uintptr_t> table{RE::VTABLE_PlayerCharacter[0]};
         PlayerUpdate::original = table.write_vfunc(0xAD, PlayerUpdate::thunk);
-        REL::Relocation<std::uintptr_t> jump{RE::VTABLE_JumpHandler[0]};
         JumpFilter::original = jump.write_vfunc(1, JumpFilter::thunk);
-        REL::Relocation<std::uintptr_t> sneak{RE::VTABLE_SneakHandler[0]};
         SneakFilter::original = sneak.write_vfunc(1, SneakFilter::thunk);
         PlayerGraphFilter::install();
         PlayerFootstepFilter::install();
         ArmedIdleChannels::install();
-        initializeArmedSprintIdle(armedIdleEligible);
+        initializeArmedSprintIdle(armedIdleEligible,firstPersonSprintIdleEligible);
         initializeFlightPose(unarmedPoseEligible,[](RE::PlayerCharacter*){return bodyMotion.pose();});
         configureFlightPoseTransitions({config.movementBlendSeconds,config.sprintBlendInSeconds,config.sprintBlendOutSeconds});
         installGlideClipGuard();
@@ -1545,7 +1890,7 @@ void message(SKSE::MessagingInterface::Message* message) {
             SKSE::log::error("Wing-art driver unavailable; AWU/MDDA flight disabled; native Vampire Lord backend readiness is independent");
             if(!vampireSceneReady())break;
         }
-        SKSE::log::info("Integrated providers revision=vlrn-auto-7-se1597; Wingflight 0.4.5; vanilla/VLrn/AWU and custom wing support; SE 1.5.97 runtime dispatch");
+        SKSE::log::info("Integrated providers revision=vlrn-auto-7-se1597; Wingflight 1.0; vanilla/VLrn/AWU and custom wing support; SE 1.5.97 runtime dispatch");
         installHeldWingEvents();
         SKSE::log::info("Better Jumping detected={}; ground/ineligible jumps preserve original handler; eligible air presses belong to Wingflight",
             GetModuleHandleW(L"BetterJumpingSE.dll") != nullptr);
@@ -1561,7 +1906,7 @@ void message(SKSE::MessagingInterface::Message* message) {
 
 extern "C" __declspec(dllexport) constinit SKSE::PluginVersionData SKSEPlugin_Version = [] {
     SKSE::PluginVersionData version;
-    version.PluginVersion({0, 4, 5, 0}); version.PluginName("Wingflight"); version.AuthorName("ROSVER");
+    version.PluginVersion({1, 0, 0, 0}); version.PluginName("Wingflight"); version.AuthorName("ROSVER");
     // The generic-struct flag covers CommonLib's version-selected accessors;
     // the post-629-only bit is rejected by older SKSE loaders.
     version.UsesAddressLibrary(); version.UsesNoStructs();
@@ -1574,7 +1919,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterfac
     if(!skse||!info)return false;
     info->infoVersion=SKSE::PluginInfo::kVersion;
     info->name="Wingflight";
-    info->version=REL::Version(0,4,5,0).pack();
+    info->version=REL::Version(1,0,0,0).pack();
     const auto version=skse->RuntimeVersion();
     return !skse->IsEditor()&&runtime::supported(runtime::selectSKSE(version[0],version[1],version[2],version[3]));
 }
@@ -1600,8 +1945,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
     }
     installDiagnosticLog();
     SKSE::log::info("SKSE runtime identity: {}.{}.{} storeType={} (0=Bethesda/Steam, 1=GOG); executable file version selects Address Library",host[0],host[1],host[2],host[3]);
-    SKSE::log::info("Flight poses revision=dynamic-leg-poses-1: configurable native flight transitions; BodyPose=1/2/3; INI schema migration; single OAR pose group and FAR fallback");
-    SKSE::log::info("Flight steering revision=reverse-brake-1: near-opposite movement brakes through zero; body facing follows requested flight direction");
+    SKSE::log::info("Flight poses revision=dynamic-leg-poses-1: configurable native flight transitions; BodyPose=1/2/3; INI schema migration; male and female OAR poses with WingFlight or FAR loops");
     SKSE::log::info("Flight leg handoff revision=weapon-transition-1: draw/sheath and pose recovery retain continuous lower-body coverage");
     SKSE::log::info("Runtime compatibility: runtime={} store={} structs={} bodyHook={}",
         runtimeName(),runtime::gog(runtimeBackend())?"GOG":"Steam",runtime::before629(runtimeBackend())?"pre-629":"post-629",
@@ -1614,6 +1958,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
     }
     logging::configure(config.logSamples);
     SKSE::log::info("Logging initialized: DetailedLogging={}; initialization, compatibility, warnings and errors always retained; revision=logging-9",config.logSamples);
+    SKSE::log::info("Flight steering: TDMFlightFacing={} ControlFlightFacing={} WingbeatPropulsion={}",config.faceFlight,config.controlFlightFacing,config.wingbeatPropulsion);
     SKSE::log::info("Sprint wings revision=configurable-recovery-1: HighSpeedFlapHoldSeconds={:.2f}; entry reuses downswing only above estimated 70 percent raised height",config.highSpeedFlapHoldSeconds);
     SKSE::log::info("Flight collision revision=unarmed-pain-3: damaging impact ends flight, unarmed flesh impact plus native player Hit topic; Enabled={} Multiplier={:.2f} DamageActors={} MinImpactSpeed={:.2f}",config.collision.enabled,config.collision.multiplier,config.collision.damageActors,config.collision.minSpeed);
     SKSE::log::info("AWU jump preview revision=absolute-over-open-5: open={:.2f}% initialOpen={:.2f}% opening={:.2f}s settle={:.2f}s flutterPeriod={:.2f}s flutterAmplitude={:.2f} (independent of SpreadAmplitudeMultiplier)",config.jumpWingOpenPercent,config.jumpWingOverOpenPercent,config.jumpWingOpenSeconds,config.jumpWingSettleSeconds,config.jumpWingFlutterPeriod,config.jumpWingFlutterAmplitude);
@@ -1624,7 +1969,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
         vm->RegisterFunction("IsEnabled", "WingflightNative", +[](RE::StaticFunctionTag*) -> bool { return ready.load(); });
         return true;
     });
-    SKSE::log::info("Wingflight 0.4.5 for Skyrim {}. {} adapters. FAR resource defaults and optional OAR flight poses; integrated and custom wing providers; optional Mod Control Panel.",runtimeName(),config.profiles.size());
+    SKSE::log::info("Wingflight 1.0 for Skyrim {}. {} adapters. WingFlight or FAR poses; integrated and custom wing providers; optional Mod Control Panel.",runtimeName(),config.profiles.size());
     const bool listening=SKSE::GetMessagingInterface()->RegisterListener(message);
     if(!listening)SKSE::log::critical("Wingflight cannot load: SKSE lifecycle listener registration failed");
     return listening;

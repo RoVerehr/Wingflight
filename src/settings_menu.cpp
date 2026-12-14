@@ -1,6 +1,6 @@
 #include "settings_menu.hpp"
 #include "live_settings.hpp"
-#include "gamepad_input.hpp"
+#include "flight_buttons.hpp"
 #include "diagnostics.hpp"
 #include "registered_wings.hpp"
 #include "wing_appearance.hpp"
@@ -12,24 +12,42 @@
 #include <memory>
 #include <mutex>
 #include <format>
-#pragma warning(push)
-#pragma warning(disable: 4996 4099 5054) // Unmodified third-party API header.
-#include "SKSEMenuFramework.h"
-#pragma warning(pop)
+#include "menu_panel.hpp"
 
 namespace wingflight {
 namespace {
 std::mutex menuMutex;
 Configuration draft;
+// The menu draft can start from a saved INI. Use the same fresh defaults
+// as the startup loader for hints, independent of edits and saves.
+const Configuration factorySettings;
+const auto factoryNumbers=[]{
+    Configuration values;
+    std::array<float,liveFloatSettings.size()> result{};
+    for(std::size_t i=0;i<result.size();++i)result[i]=liveFloatSettings[i].value(values);
+    return result;
+}();
 ApplyMenuSettings applySettings;
 ApplyWingAppearanceSettings applyAppearanceSettings;
 appearance::ProfileSettings appearanceDraft;
-std::string appearanceKey,appearanceStatus="Changes apply only to the wings currently equipped or summoned.";
+std::string appearanceKey,appearanceStatus;
 std::uint64_t appearanceRevision{};
-bool appearancePending{};
-std::string status="Changes take effect after Apply and Save. No game restart is required.";
-bool pending{};
-int capture{}; // keyboard 1..3, gamepad 4..6; guarded by menuMutex
+bool appearancePending{},appearanceEdited{},appearanceSaved{};
+std::string status;
+bool pending{},edited{},savedSettings{};
+int flightTab{},steeringTab{};
+bool sidebarChinese{};
+void modified() {edited=true;savedSettings=false;status.clear();}
+using BindingField = std::uint32_t Configuration::*;
+struct FlightControl { const char* label; BindingField key,pad; };
+constexpr FlightControl flightControls[]={
+    {"Cycle Mode",&Configuration::modeKey,&Configuration::padMode},
+    {"Exit Flight",&Configuration::landKey,&Configuration::padLand},
+    {"Descend",&Configuration::descendKey,&Configuration::padDescend},
+    {"Stunt",&Configuration::stuntKey,&Configuration::padStunt}
+};
+BindingField capture{}; // Guarded by menuMutex.
+bool capturingPad{};
 bool hotkeyWasEnabled{};
 std::atomic_bool registered{};
 std::unique_ptr<SKSEMenuFramework::Model::InputEvent> captureInput;
@@ -38,6 +56,8 @@ MainWindow mainWindow{};
 
 std::string keyName(std::uint32_t code) {
     if(code==0)return "Unbound";
+    if(code>=SKSE::InputMap::kMacro_MouseButtonOffset && code<SKSE::InputMap::kMacro_MouseWheelOffset)
+        return SKSE::InputMap::GetMouseButtonName(code);
     static constexpr std::pair<unsigned,const char*> names[]={
         {1,"Escape"},{2,"1"},{3,"2"},{4,"3"},{5,"4"},{6,"5"},{7,"6"},{8,"7"},{9,"8"},{10,"9"},{11,"0"},
         {12,"Minus"},{13,"Equals"},{14,"Backspace"},{15,"Tab"},{16,"Q"},{17,"W"},{18,"E"},{19,"R"},{20,"T"},
@@ -53,48 +73,43 @@ std::string keyName(std::uint32_t code) {
     return std::format("Scan code {}",code);
 }
 void endCapture() {
-    capture=0;
+    capture=nullptr;capturingPad=false;
     SKSEMenuFramework::SetHotkeyEnabled(hotkeyWasEnabled);
 }
 bool __stdcall onInput(RE::InputEvent* event) {
     std::lock_guard lock(menuMutex);
     if(!capture)return false;
-    if(!settingsMenuOpen()){endCapture();return false;}
+    if(!settingsMenuOpen()){endCapture();status.clear();return false;}
+    // Mouse clicks still operate Cancel Binding while waiting for a gamepad.
+    if(capturingPad && event && event->GetDevice()==RE::INPUT_DEVICE::kMouse)return false;
     if(const auto button=event?event->AsButtonEvent():nullptr;button&&button->IsDown()) {
-        const bool keyboard=button->device==RE::INPUT_DEVICE::kKeyboard;
-        const bool gamepad=button->device==RE::INPUT_DEVICE::kGamepad;
-        const auto id=gamepad?canonicalGamepadButton(button->GetIDCode()):button->GetIDCode();
-        if(keyboard&&id==1){endCapture();status="Binding cancelled.";return true;}
-        if(capture<=3) {
-            if(!keyboard||id>255)return true;
-            if(capture==1)draft.modeKey=id;
-            else if(capture==2)draft.landKey=id;
-            else draft.descendKey=id;
+        const auto device = button->GetDevice();
+        const auto binding = flightButton(device, button->GetIDCode());
+        if(binding.key==1){endCapture();status="Binding cancelled.";return true;}
+        if(!capturingPad) {
+            if(!binding.key)return true;
+            draft.*capture=binding.key;
         } else {
-            if(!gamepad)return true;
+            if(device!=RE::INPUT_DEVICE::kGamepad)return true;
+            const auto id=binding.gamepad;
             if(!validGamepadButton(id)||id==0){status="Unsupported gamepad button. Choose another button or cancel.";
                 diagnostic::report("settings.gamepad-capture-unsupported","keep waiting for supported button",nullptr,
                     std::to_string(id),id);return true;}
-            if(capture==4)draft.padMode=id;
-            else if(capture==5)draft.padLand=id;
-            else draft.padDescend=id;
+            draft.*capture=id;
         }
-        endCapture();status="New binding selected. Use Apply and Save to activate it.";
+        endCapture();modified();
     }
     return true;
 }
-void tooltip(const char* text) {
-    if(ImGuiMCP::IsItemHovered())ImGuiMCP::SetTooltip("%s",text);
-}
-void actions() {
-    ImGuiMCP::Separator();
-    if(ImGuiMCP::Button("Apply and Save")) {
+void actions(const menu::Panel& panel) {
+    if(panel.save(pending?"Saving...":savedSettings?"Saved":edited?"Apply and Save *":"Apply and Save",
+        status.empty()?"Save all shared settings and controls for every character. Wing Appearance and Custom Wings save separately.":nullptr,edited)) {
         const auto error=validateLiveSettings(draft);
         if(!error.empty()){
             status=error;diagnostic::report("settings.validation-failed","do not apply draft settings",nullptr,error);}
         else {
             roundLiveSettings(draft);
-            pending=true;status="Applying settings...";
+            pending=true;savedSettings=false;status.clear();
             const auto candidate=draft;
             SKSE::GetTaskInterface()->AddTask([candidate] {
                 std::string error;
@@ -103,175 +118,293 @@ void actions() {
                 std::lock_guard lock(menuMutex);
                 pending=false;
                 if(error.empty()) {
-                    status="Applied and saved to Data/SKSE/Plugins/Wingflight/Settings.ini.";
+                    status.clear();edited=false;savedSettings=true;
                     SKSE::log::debug("Mod Control Panel: live settings applied and saved");
                 } else {status="Settings were not applied: "+error;SKSE::log::warn("Mod Control Panel: {}",error);}
             });
         }
     }
-    ImGuiMCP::TextWrapped("%s",status.c_str());
+    if(!status.empty())panel.note(menu::statusText(status,menu::chinese).c_str(),true);
 }
-void renderSection(const char* section) {
-    std::lock_guard lock(menuMutex);
-    ImGuiMCP::TextWrapped("Adjust values here, then select Apply and Save. Settings are shared across characters.");
-    ImGuiMCP::TextWrapped("Hover over a parameter for its meaning. Ctrl-click a slider to enter an exact value.");
-    if(std::string_view(section)=="FreeFlight")
-        ImGuiMCP::TextWrapped("Automatic beats add lift during the downstroke, then coast under Flight/Gravity. Hold Descend for automatic wingbeats targeting Flight/DescentSpeed; Space still gives a full manual beat. Manual mode uses the same descending beats without holding Descend. Release resumes hovering at the new altitude. High-speed flight ignores Descend and follows the camera. AutoFlapCost = 0 makes automatic beats free.");
-    if(std::string_view(section)=="Flight")
-        ImGuiMCP::TextWrapped("Fairy/Chaurus wings use continuous flight: hover at rest, hold Jump to rise, hold Descend to descend. K is ignored. Camera direction controls high-speed flight. Descent uses DescentSpeed; outside-flight held-Jump glide uses the separate GlideFallSpeed. RiseSpeed is in AWU Fairy.ini and requires a restart. Wingbeat impulse/cost settings do not apply.");
-    ImGuiMCP::BeginDisabled(pending||capture!=0);
-    auto slider=[](const LiveFloatSetting& setting){
-        ImGuiMCP::SliderFloat(setting.key,&setting.value(draft),setting.minimum,setting.maximum,"%.2f");
-        tooltip(setting.help);
-    };
-    // Draw only the parameter for the selected ground behavior; keep both values.
-    const auto groundHover=std::find_if(liveFloatSettings.begin(),liveFloatSettings.end(),
-        [](const auto& setting){return std::string_view(setting.key)=="GroundHoverHeight";});
-    const auto groundSpeed=std::find_if(liveFloatSettings.begin(),liveFloatSettings.end(),
-        [](const auto& setting){return std::string_view(setting.key)=="GroundWingIdleSpeedPercent";});
-    const auto groundBeat=std::find_if(liveFloatSettings.begin(),liveFloatSettings.end(),
-        [](const auto& setting){return std::string_view(setting.key)=="GroundBeatDistance";});
-    for(const auto& setting:liveFloatSettings)if(std::string_view(setting.section)==section
-        &&&setting!=&*groundHover&&&setting!=&*groundSpeed&&&setting!=&*groundBeat)slider(setting);
-    if(std::string_view(section)=="Flight") {
-        ImGuiMCP::Checkbox("Allow Flight While Overencumbered",&draft.tuning.allowOverencumberedFlight);
-        tooltip("Off by default: Skyrim's native overencumbrance check blocks player takeoff and held-Jump glide. Becoming overencumbered during either ends it normally. On permits flight regardless of carried weight. Does not change ordinary jumping, wing animations or NPC flight. Apply and Save takes effect immediately.");
-        ImGuiMCP::Checkbox("End Flight on Ground",&draft.tuning.endFlightOnGround);
-        tooltip("On: supporting ground ends full flight. Off: retain flight and use Ground Contact Behavior below. Held-Jump glide, damaging collisions and other flight interruptions keep their normal exit rules.");
-        ImGuiMCP::BeginDisabled(draft.tuning.endFlightOnGround);
-        int groundMode=draft.tuning.groundWingIdle?1:0;
-        const char* groundChoices[]={"Normal flight (keep automatic lift)","Ground wing idle (Space to take off)"};
-        if(ImGuiMCP::Combo("Ground Contact Behavior",&groundMode,groundChoices,2))draft.tuning.groundWingIdle=groundMode==1;
-        tooltip("Only with End Flight on Ground off. Normal flight uses low ground beats in both K modes, up to GroundHoverHeight. Within GroundBeatDistance of the floor below, beats keep the normal cadence; farther away, beat speed adjusts itself so you sink at about DescentSpeed. Space leaves this floor cycle without changing the selected K mode. Ground wing idle keeps visual beats without automatic lift or beat cost; Space still lifts off. Apply and Save switches live.");
-        if(draft.tuning.groundWingIdle){
-            ImGuiMCP::SliderFloat("Ground wing idle speed (%)",&groundSpeed->value(draft),groundSpeed->minimum,groundSpeed->maximum,"%.0f%%");
-            tooltip(groundSpeed->help);
-        }else{
-            slider(*groundHover);slider(*groundBeat);}
-        ImGuiMCP::EndDisabled();
-        ImGuiMCP::Checkbox("DisableSprintWhenArmed",&draft.disableSprintWhenArmed);
-        tooltip("Disable armed sprint flight. Drawing a weapon also ends high-speed flight. Ground sprint is unchanged.");
+
+struct SettingsPage : menu::Panel {
+    explicit SettingsPage(const char* title):Panel(title) {
+        ImGuiMCP::BeginDisabled(pending||capture!=nullptr);
+        actions(*this);
     }
-    if(std::string_view(section)=="Jump") {
-        ImGuiMCP::Checkbox("Fold Wings While Sneaking",&draft.foldWingsWhileSneaking);
-        tooltip("Keep player AWU dragon/feather wings folded while sneaking on the ground, in first or third person. Independent of Control Jump Wing Animations. Jumping, gliding, full flight and swimming take priority. Default off. Apply and Save takes effect immediately.");
-        ImGuiMCP::Checkbox("Control Jump Wing Animations",&draft.controlJumpWingAnimations);
-        tooltip("Control partial jump opening and require held Jump for AWU dragon/feather airborne flutter, including falling after flight exit or stepping off a ledge. While swimming, block only wing jump-opening events; normal ascent and swimming animations stay native. Sneaking, weapon draw and casting stay native. Off restores native jump/fall wing behavior. Full flight and the separate Glide/Enabled setting are unchanged. Apply and Save takes effect immediately.");
+    ~SettingsPage(){ImGuiMCP::EndDisabled();}
+    void toggle(const char* label,bool& setting,bool initial,const char* tip) const {
+        if(check(label,setting,initial,tip))modified();
     }
-    if(std::string_view(section)=="General") {
-        ImGuiMCP::Checkbox("Detailed Logging",&draft.logSamples);
-        tooltip("Off keeps initialization, compatibility checks, warnings and errors. On also records flight, wing, animation, NPC and combat details in Wingflight.log. Apply and Save takes effect immediately.");
-        ImGuiMCP::TextWrapped("Leave off for normal play. Enable before reproducing a problem, then turn it off after collecting the log. Warnings and errors are always recorded.");
-    }
-    if(std::string_view(section)=="NPCFlight") {
-        ImGuiMCP::Checkbox("Allow NPC Flight",&draft.actors.enabled);
-        tooltip("Allow winged NPCs following the player to take off. Off prevents new takeoffs and safely lands airborne NPCs. Does not change player flight.");
-        ImGuiMCP::Checkbox("Allow Air Combat",&draft.actors.airCombat);
-        tooltip("Allow already-flying followers to fight in air. Native AI chooses enemies, equipment and attacks; Wingflight moves melee fighters into reach and keeps ranged fighters at weapon range. Off safely lands them for combat. Fleeing or unavailable combat data falls back to ground combat.");
-        ImGuiMCP::Checkbox("Give Wings to Wingless Followers",&draft.actors.autoWings);
-        tooltip("While you are in full flight, temporarily give following NPCs the selected AWU wings if they have no supported wings. Requires Animated Wings Ultimate and its wing providers. Existing wings take priority. No equipment or permanent abilities are added. When you stop flying or disable this option, followers land before the temporary wings are removed. Default off.");
-        const auto wingOptions=followerWingOptions();
-        if(wingOptions.empty())ImGuiMCP::TextWrapped("Temporary wings require Animated Wings Ultimate and its installed wing providers.");
-        else{
-            int selected=-1;std::vector<const char*> labels;
-            for(std::size_t i=0;i<wingOptions.size();++i){labels.push_back(wingOptions[i].name.c_str());if(wingOptions[i].effectID==draft.actors.autoWingsEffect)selected=static_cast<int>(i);}
-            ImGuiMCP::BeginDisabled(!draft.actors.enabled||!draft.actors.autoWings);
-            if(ImGuiMCP::Combo("AWU wing style",&selected,labels.data(),static_cast<int>(labels.size()))&&selected>=0)
-                draft.actors.autoWingsEffect=wingOptions[selected].effectID;
-            tooltip("Choose from installed, recognized AWU wing styles. After Apply and Save, newly created pairs use this style. Followers already in flight keep their current wings until landing.");
-            ImGuiMCP::EndDisabled();
-            if(selected<0)ImGuiMCP::TextWrapped("The saved wing style is unavailable. Select an installed style to use automatic wings.");
+    void fields(MenuGroup section,const char* heading=nullptr) const {
+        if(heading)group(heading);
+        for(std::size_t i=0;i<liveFloatSettings.size();++i){
+            const auto& f=liveFloatSettings[i];
+            if(f.group!=section)continue;
+            const int precision=f.group==MenuGroup::idle?0:2;
+            const auto text=menu::fieldText(f.key,f.label,f.help,menu::chinese);
+            if(slider(text.label,f.value(draft),factoryNumbers[i],f.minimum,f.maximum,f.unit,text.tip,f.key,precision))modified();
         }
-        ImGuiMCP::TextWrapped("FollowDistance sets the gap behind your current position. Apply and Save changes these settings without restarting. NPCs need supported wings (or the temporary AWU wings above) and an active follow order. Air combat ends in following or landing when combat stops.");
     }
-    if(std::string_view(section)=="LowerBody") {
-        ImGuiMCP::Checkbox("RelaxedArmedLegs",&draft.legRelaxation.enabled);
-        tooltip("Armed full flight only. Off restores the previous fixed-leg overlay; unarmed poses are unchanged.");
-        ImGuiMCP::Checkbox("SecondaryMotion",&draft.legRelaxation.secondaryMotion);
-        tooltip("Enable damped calf/ankle inertia. Off keeps the selected thigh animation retention without procedural swing.");
-        ImGuiMCP::TextWrapped("Apply and Save changes these values live. Parameter changes and swing toggles blend smoothly. LowerBody/Enabled remains an INI-only startup switch.");
+};
+void __stdcall renderFlight(){
+    std::lock_guard lock(menuMutex);
+    SettingsPage page("Flight");
+    page.tabs({"Motion","Wingbeats","Sprint","Ground"},flightTab);
+    constexpr const char* ids[]={"motion","wingbeats","sprint","ground"};
+    menu::Body body(ids[flightTab]);
+    if(!body.visible)return;
+    switch(flightTab){
+    case 0:
+        page.group("Movement");
+        page.toggle("Wingbeat propulsion (experimental)",draft.wingbeatPropulsion,factorySettings.wingbeatPropulsion,
+            "In Free Flight, the wings angle into starts and turns, returning a little faster between downstrokes. In unarmed directional flight, posture follows speed and limbs sway with acceleration. Descend uses shallower beats and adjusts lift to control the sink rate. Manual Flight still needs a flap to accelerate. Applies to AWU dragon and feather wings in ordinary flight. Speed and Drag still apply. Turn off and save to restore the original controls.");
+        page.fields(MenuGroup::movement);
+        page.toggle("Control flight facing",draft.controlFlightFacing,factorySettings.controlFlightFacing,"Third-person flight with TDM. Move relative to the camera without turning toward A, D or S. Release horizontal movement to orbit the character. Off restores the original forward/diagonal assist and lets TDM handle sideways and backward facing.");
+        page.fields(MenuGroup::vertical,"Vertical flight");
+        page.fields(MenuGroup::glide,"Gliding");
+        page.note("Hover for details. Ctrl-click a slider to type a value.");
+        break;
+    case 1:
+        page.fields(MenuGroup::manual,"Manual wingbeats");
+        page.fields(MenuGroup::automatic,"Automatic wingbeats");
+        page.fields(MenuGroup::boost,"Sprint speed bonus");
+        page.note("Fairy and Chaurus wings fly continuously. Hover for details.");
+        menu::help("They hover at rest. Hold Jump to rise or Descend to sink. Cycle Mode, wingbeat impulse and beat costs do not apply. Descent speed controls flight, while glide fall speed controls held-Jump gliding. Set RiseSpeed in AWU Fairy.ini and restart to change it.");
+        break;
+    case 2:
+        page.fields(MenuGroup::angles,"Climb and dive");
+        if(status.empty() && !sprint::foldAnglesOrdered(draft.tuning.sprint))
+            page.note("Set full fold at least 1 degree beyond the dive angle.",true);
+        page.fields(MenuGroup::dive,"Dive speed");
+        page.fields(MenuGroup::fold,"Wing motion");
+        page.toggle("Disable sprint when armed",draft.disableSprintWhenArmed,factorySettings.disableSprintWhenArmed,"Disable armed sprint flight. Drawing a weapon also ends high-speed flight. Ground sprint is unchanged.");
+        break;
+    case 3: {
+        page.group("Takeoff and landing");
+        page.toggle("Allow flight while overencumbered",draft.tuning.allowOverencumberedFlight,factorySettings.tuning.allowOverencumberedFlight,"Skyrim's native overencumbrance check blocks player takeoff and held-Jump glide. Becoming overencumbered during either ends it normally. On permits flight regardless of carried weight. Does not change ordinary jumping, wing animations or NPC flight. Apply and Save takes effect immediately.");
+        page.toggle("End flight on ground",draft.tuning.endFlightOnGround,factorySettings.tuning.endFlightOnGround,"On: supporting ground ends full flight. Off: retain flight and use Ground Contact Behavior below. Held-Jump glide, damaging collisions and other flight interruptions keep their normal exit rules.");
+        page.group("Ground contact");
+        ImGuiMCP::BeginDisabled(draft.tuning.endFlightOnGround);
+        int mode=draft.tuning.groundWingIdle?1:0;
+        const char* choices[]={menu::tr("Normal flight (automatic lift)"),menu::tr("Ground wing idle (Jump to take off)") };
+        if(page.combo("When flight stays active",mode,choices,2,choices[factorySettings.tuning.groundWingIdle?1:0],
+            "Normal flight keeps low automatic beats near the floor. Ground wing idle animates the wings without lift or stamina cost. Press Jump to lift off in either mode.")){
+            draft.tuning.groundWingIdle=mode==1;
+            modified();
+        }
+        page.fields(draft.tuning.groundWingIdle?MenuGroup::idle:MenuGroup::ground);
+        ImGuiMCP::EndDisabled();
+        if(draft.tuning.endFlightOnGround)page.note("Turn off End flight on ground to adjust ground contact.");
+        break;
     }
-    if(std::string_view(section)=="Collision") {
-        ImGuiMCP::Checkbox("Enabled",&draft.collision.enabled);
-        tooltip("Enable physical collision damage during flight. One contact episode cannot drain health repeatedly. Native falling after exiting flight is unchanged.");
-        ImGuiMCP::Checkbox("DamageActors",&draft.collision.damageActors);
-        tooltip("Also damage directly contacted NPCs/creatures, including allies. The player remains vulnerable when this option is off.");
-        ImGuiMCP::TextWrapped("Uses actual physics contacts, not nearby actors. Closing speed into a surface determines damage. Menus and bat travel suspend detection. Apply and Save changes these options live.");
     }
-    actions();
+}
+void __stdcall renderWingSteering(){
+    std::lock_guard lock(menuMutex);
+    SettingsPage page("Wing Steering");
+    page.tabs({"Direction","Braking"},steeringTab);
+    constexpr const char* ids[]={"direction","braking"};
+    menu::Body body(ids[steeringTab]);
+    if(!body.visible)return;
+    switch(steeringTab){
+    case 0:
+        page.fields(MenuGroup::direction,"Directional poses");
+        page.fields(MenuGroup::response,"Response");
+        page.fields(MenuGroup::turn,"Inside and outside wings");
+        break;
+    case 1:
+        page.fields(MenuGroup::brake,"High-speed braking");
+        page.fields(MenuGroup::settle,"Final wingbeat");
+        page.note("Braking affects speed and rebound, including when climbing or diving.");
+        break;
+    }
+}
+void __stdcall renderJump(){
+    std::lock_guard lock(menuMutex);
+    SettingsPage page("Jump");
+    menu::Body body("jump");
+    if(!body.visible)return;
+    page.fields(MenuGroup::jump,"Ground jump");
+    page.toggle("Control jump wing animations",draft.controlJumpWingAnimations,factorySettings.controlJumpWingAnimations,"Control partial jump opening and require held Jump for AWU dragon/feather airborne flutter, including falling after flight exit or stepping off a ledge. While swimming, block only wing jump-opening events; normal ascent and swimming animations stay native. Sneaking, weapon draw and casting stay native. Off restores native jump/fall wing behavior. Full flight and the separate Glide/Enabled setting are unchanged. Apply and Save takes effect immediately.");
+    page.toggle("Disable AWU Sneaking Wing Animation",draft.foldWingsWhileSneaking,factorySettings.foldWingsWhileSneaking,"Disable the player's special AWU sneaking wing animation and keep the normal resting wing pose while sneaking on the ground. Applies to AWU dragon/feather wings in first or third person. Independent of Control Jump Wing Animations. Jumping, gliding, full flight and swimming take priority. Apply and Save takes effect immediately.");
+    page.fields(MenuGroup::opening,"Wing opening");
+    page.fields(MenuGroup::flutter,"Flutter");
+}
+void __stdcall renderLogging(){
+    std::lock_guard lock(menuMutex);
+    SettingsPage page("Logging");
+    menu::Body body("logging");
+    if(!body.visible)return;
+    page.group("Diagnostics");
+    page.toggle("Detailed logging",draft.logSamples,factorySettings.logSamples,"Off keeps initialization, compatibility checks, warnings and errors. On also records flight, wing, animation, NPC and combat details in Wingflight.log. Apply and Save takes effect immediately.");
+    page.note("Enable before reproducing a problem, then turn it off after collecting Wingflight.log. Warnings and errors are always recorded.");
+}
+void __stdcall renderNPCFlight(){
+    std::lock_guard lock(menuMutex);
+    SettingsPage page("NPC Flight");
+    menu::Body body("followers");
+    if(!body.visible)return;
+    page.group("Followers");
+    page.toggle("Allow NPC flight",draft.actors.enabled,factorySettings.actors.enabled,"Allow winged NPCs following the player to take off. Off prevents new takeoffs and safely lands airborne NPCs. Does not change player flight.");
+    page.toggle("Allow air combat",draft.actors.airCombat,factorySettings.actors.airCombat,"Allow already-flying followers to fight in air. Native AI chooses enemies, equipment and attacks; Wingflight moves melee fighters into reach and keeps ranged fighters at weapon range. Off safely lands them for combat. Fleeing or unavailable combat data falls back to ground combat.");
+    page.fields(MenuGroup::followers);
+    page.group("Temporary wings");
+    page.toggle("Give wings to wingless followers",draft.actors.autoWings,factorySettings.actors.autoWings,"While you are in full flight, temporarily give following NPCs the selected AWU wings if they have no supported wings. Requires Animated Wings Ultimate and its wing providers. Existing wings take priority. No equipment or permanent abilities are added. When you stop flying or disable this option, followers land before the temporary wings are removed.");
+    const auto options=followerWingOptions();
+    if(options.empty()){
+        page.note("Temporary wings require Animated Wings Ultimate and its wing providers.");
+        return;
+    }
+    int selected=-1;
+    const char* initialStyle=nullptr;
+    std::vector<const char*> labels;
+    labels.reserve(options.size());
+    for(std::size_t i=0;i<options.size();++i){
+        labels.push_back(options[i].name.c_str());
+        if(options[i].effectID==factorySettings.actors.autoWingsEffect)initialStyle=labels.back();
+        if(options[i].effectID==draft.actors.autoWingsEffect)selected=static_cast<int>(i);
+    }
+    ImGuiMCP::BeginDisabled(!draft.actors.enabled||!draft.actors.autoWings);
+    if(page.combo("AWU wing style",selected,labels.data(),static_cast<int>(labels.size()),initialStyle,
+        "Choose an installed AWU wing style for new pairs. Airborne followers keep their wings until landing.") && selected>=0){
+        draft.actors.autoWingsEffect=options[selected].effectID;
+        modified();
+    }
     ImGuiMCP::EndDisabled();
+    if(selected<0)page.note("The saved wing style is unavailable. Select an installed style.",true);
+}
+void __stdcall renderLowerBody(){
+    std::lock_guard lock(menuMutex);
+    SettingsPage page("Lower Body");
+    menu::Body body("legs");
+    if(!body.visible)return;
+    page.group("Armed flight");
+    page.toggle("Relax legs while armed",draft.legRelaxation.enabled,factorySettings.legRelaxation.enabled,"Armed full flight only. Off restores the previous fixed-leg overlay; unarmed poses are unchanged.");
+    page.fields(MenuGroup::legs);
+    page.group("Calves and ankles");
+    page.toggle("Secondary motion",draft.legRelaxation.secondaryMotion,factorySettings.legRelaxation.secondaryMotion,"Enable damped calf/ankle inertia. Off keeps the selected thigh animation retention without procedural swing.");
+    page.fields(MenuGroup::swing);
+    page.note("LowerBody/Enabled is a startup setting in the INI.");
+}
+void __stdcall renderCollision(){
+    std::lock_guard lock(menuMutex);
+    SettingsPage page("Collision");
+    menu::Body body("collision");
+    if(!body.visible)return;
+    page.group("Impact damage");
+    page.toggle("Enable collision damage",draft.collision.enabled,factorySettings.collision.enabled,"Enable physical collision damage during flight. One contact episode cannot drain health repeatedly. Native falling after exiting flight is unchanged.");
+    page.toggle("Damage other actors",draft.collision.damageActors,factorySettings.collision.damageActors,"Also damage directly contacted NPCs/creatures, including allies. The player remains vulnerable when this option is off.");
+    page.fields(MenuGroup::impact);
+    page.note("Damage depends on closing speed at contact. Menus and bat travel pause detection.");
 }
 void __stdcall renderAppearance(){
     const auto current=currentWingAppearance();
     std::lock_guard lock(menuMutex);
     if(current.key!=appearanceKey||current.revision!=appearanceRevision){
+        if(appearanceKey!=current.key){appearanceSaved=false;appearanceStatus.clear();}
         appearanceKey=current.key;appearanceRevision=current.revision;appearanceDraft=current.values;
+        appearanceEdited=false;
     }
-    ImGuiMCP::TextWrapped("Current wings: %s",current.key.empty()?"None - equip or summon supported wings":current.name.c_str());
-    ImGuiMCP::TextWrapped("Each pair of wings remembers its own settings. Equip different wings to edit them here. Apply and Save changes only the wings shown above.");
-    if(!current.error.empty())ImGuiMCP::TextWrapped("%s",current.error.c_str());
-    ImGuiMCP::BeginDisabled(current.key.empty()||appearancePending||pending||capture!=0);
-    ImGuiMCP::SliderFloat("Normal size (%)",&appearanceDraft.normalScale,10,200,"%.2f%%");
-    tooltip("Wing size outside Wingflight flight/glide. 100% is the model's original size. Ordinary jumps use this size.");
-    ImGuiMCP::SliderFloat("Flying size (%)",&appearanceDraft.flightScale,10,200,"%.2f%%");
-    tooltip("Size during full flight or held-Jump glide, including retained ground flight. Entering and exiting blends over about half a second; paused game time does not advance the blend.");
-    ImGuiMCP::SliderFloat("Vertical offset",&appearanceDraft.verticalOffset,-60,60,"%.2f");
-    tooltip("Move this pair of wings along the torso in Skyrim units. Negative moves toward the waist. The same height is used in both size modes.");
-    if(ImGuiMCP::Button("Restore original size and position"))appearanceDraft={};
-    ImGuiMCP::Separator();
-    if(ImGuiMCP::Button("Apply and Save")){
-        appearancePending=true;appearanceStatus="Saving current wing settings...";
+    menu::Panel page("Wing Appearance");
+    ImGuiMCP::BeginDisabled(current.key.empty()||appearancePending||pending||capture!=nullptr);
+    if(page.save(appearancePending?"Saving...":appearanceSaved?"Saved":appearanceEdited?"Apply and Save *":"Apply and Save",
+                 "Save only for the wings shown here. Each pair remembers its own settings.",appearanceEdited)){
+        appearancePending=true;appearanceSaved=false;appearanceStatus.clear();
         const auto key=appearanceKey;const auto values=appearanceDraft;
         SKSE::GetTaskInterface()->AddTask([key,values]{
             std::string error;try{error=applyAppearanceSettings(key,values);}catch(const std::exception& e){error=e.what();}
             std::lock_guard lock(menuMutex);appearancePending=false;
-            appearanceStatus=error.empty()?"Saved for these wings. Other wings keep their own settings.":error;
+            if(key==appearanceKey){
+                appearanceStatus=error;
+                appearanceSaved=error.empty();
+                if(appearanceSaved)appearanceEdited=false;
+            }
         });
     }
-    ImGuiMCP::EndDisabled();ImGuiMCP::TextWrapped("%s",appearanceStatus.c_str());
+    ImGuiMCP::EndDisabled();
+    menu::Body body("appearance");
+    if(!body.visible)return;
+    page.group("Current wings");
+    page.note(current.key.empty()?"Equip or summon supported wings.":current.name.c_str());
+    page.note(current.error.c_str(),true);
+    page.note(appearanceStatus.c_str(),true);
+    ImGuiMCP::BeginDisabled(current.key.empty()||appearancePending||pending||capture!=nullptr);
+    page.group("Size and position");
+    constexpr appearance::ProfileSettings original{};
+    bool changed=page.slider("Normal size",appearanceDraft.normalScale,original.normalScale,10,200,"%",
+        "Size outside flight and glide, including ordinary jumps. 100% is the original size.");
+    changed|=page.slider("Flying size",appearanceDraft.flightScale,original.flightScale,10,200,"%",
+        "Size during flight and held-Jump glide, including retained ground flight. The transition takes about half a second.");
+    changed|=page.slider("Vertical offset",appearanceDraft.verticalOffset,original.verticalOffset,-60,60," units",
+        "Move both sizes along the torso in Skyrim units. Negative values move toward the waist.");
+    if(ImGuiMCP::Button(menu::tr("Restore size and position"))){appearanceDraft={};changed=true;}
+    if(changed){appearanceEdited=true;appearanceSaved=false;appearanceStatus.clear();}
+    ImGuiMCP::EndDisabled();
+    page.note("Each pair keeps its own settings. Equip different wings to edit them here.");
 }
-void __stdcall renderFlight(){renderSection("Flight");}
-void __stdcall renderFree(){renderSection("FreeFlight");}
-void __stdcall renderStamina(){renderSection("Stamina");}
-void __stdcall renderJump(){renderSection("Jump");}
-void __stdcall renderLowerBody(){renderSection("LowerBody");}
-void __stdcall renderCollision(){renderSection("Collision");}
-void __stdcall renderNPCFlight(){renderSection("NPCFlight");}
-void __stdcall renderLogging(){renderSection("General");}
-void binding(const char* label,int target,std::uint32_t& code) {
-    ImGuiMCP::PushID(label);
-    ImGuiMCP::Text("%s: %s",label,target>3?gamepadButtonName(code):keyName(code).c_str());
-    ImGuiMCP::SameLine();
-    if(ImGuiMCP::Button("Change")) {
+void binding(const menu::Panel& page,const FlightControl& control,bool gamepad) {
+    ImGuiMCP::PushID(control.label);
+    const auto field=gamepad?control.pad:control.key;
+    auto& code=draft.*field;
+    const auto initial=factorySettings.*field;
+    const auto name=gamepad?std::string(gamepadButtonName(code)):keyName(code);
+    const auto defaultName=gamepad?std::string(gamepadButtonName(initial)):keyName(initial);
+    bool unbind{};
+    if(page.binding(control.label,name.c_str(),defaultName.c_str(),unbind)) {
         hotkeyWasEnabled=SKSEMenuFramework::IsHotkeyEnabled();
-        SKSEMenuFramework::SetHotkeyEnabled(false);capture=target;
-        status=target>3?"Press the gamepad button. Escape or Cancel Binding cancels.":"Press the keyboard key. Escape cancels.";
+        SKSEMenuFramework::SetHotkeyEnabled(false);capture=field;capturingPad=gamepad;
+        status=gamepad?"Press a gamepad button. Escape or Cancel Binding cancels.":"Press a key or click a mouse button. Escape cancels.";
     }
-    ImGuiMCP::SameLine();
-    if(ImGuiMCP::Button("Unbind"))code=0;
+    if(unbind){code=0;modified();}
     ImGuiMCP::PopID();
 }
 void __stdcall renderControls() {
     std::lock_guard lock(menuMutex);
-    ImGuiMCP::TextWrapped("Keyboard bindings. Jump and Sprint follow Skyrim's own control mapping.");
-    ImGuiMCP::TextWrapped("Exit Flight releases the flight controller into native falling. This is not a slow landing command.");
-    ImGuiMCP::BeginDisabled(pending||capture!=0);
-    binding("Cycle Mode",1,draft.modeKey);
-    binding("Exit Flight",2,draft.landKey);
-    binding("Descend",3,draft.descendKey);
-    if(ImGuiMCP::Button("Default K / C / Ctrl")){draft.modeKey=37;draft.landKey=46;draft.descendKey=29;}
-    ImGuiMCP::Separator();
-    ImGuiMCP::TextWrapped("Gamepad bindings. Jump and Sprint follow Skyrim's own control mapping. Custom buttons apply immediately after Apply and Save.");
-    binding("Gamepad Cycle Mode",4,draft.padMode);
-    binding("Gamepad Exit Flight",5,draft.padLand);
-    binding("Gamepad Descend",6,draft.padDescend);
-    if(ImGuiMCP::Button("Unbind Gamepad Controls")){draft.padMode=draft.padLand=draft.padDescend=0;}
-    actions();
+    menu::Panel page("Controls");
+    ImGuiMCP::BeginDisabled(pending||capture!=nullptr);
+    actions(page);
     ImGuiMCP::EndDisabled();
-    if(capture) {
-        ImGuiMCP::TextWrapped("%s",capture>3?"Waiting for a gamepad button... Escape or Cancel Binding cancels.":"Waiting for a keyboard key... Escape cancels.");
-        if(ImGuiMCP::Button("Cancel Binding")){endCapture();status="Binding cancelled.";}
+    if(capturingPad && ImGuiMCP::Button(menu::tr("Cancel Binding"))){endCapture();status="Binding cancelled.";}
+    menu::Body body("controls");
+    if(!body.visible)return;
+    ImGuiMCP::BeginDisabled(pending||capture!=nullptr);
+    page.group("Language");
+    static bool showFontHelp{};
+    if(menu::hasChineseFont)showFontHelp=false;
+    int language=draft.chineseInterface?1:0;
+    const char* options[]={"English",menu::hasChineseFont?menu::translate("Simplified Chinese",true):"Simplified Chinese"};
+    if(page.combo("Interface language",language,options,2,options[0],
+                  "Apply and Save remembers the language. Sidebar names update after restarting Skyrim.")){
+        showFontHelp=language==1 && !menu::hasChineseFont;
+        if(!showFontHelp){
+            draft.chineseInterface=language==1;
+            menu::preferChinese.store(draft.chineseInterface);
+            modified();
+        }
     }
+    if(showFontHelp || (draft.chineseInterface&&!menu::hasChineseFont))
+        page.note("Simplified Chinese needs a compatible font. Install a Chinese font pack and enable Chinese in SKSE Menu Framework, then restart Skyrim.",true);
+    else if(draft.chineseInterface!=sidebarChinese)
+        page.note("Apply and Save remembers the language. Sidebar names update after restarting Skyrim.");
+    page.group("Keyboard and mouse");
+    for(const auto& control:flightControls)binding(page,control,false);
+    if(ImGuiMCP::Button(menu::tr("Default K / C / Ctrl / X"))){
+        for(const auto& control:flightControls)draft.*control.key=factorySettings.*control.key;
+        modified();
+    }
+    page.group("Gamepad");
+    ImGuiMCP::PushID("pad");
+    for(const auto& control:flightControls)binding(page,control,true);
+    if(ImGuiMCP::Button(menu::tr("Unbind gamepad controls"))){
+        for(const auto& control:flightControls)draft.*control.pad=0;
+        modified();
+    }
+    ImGuiMCP::PopID();
+    ImGuiMCP::EndDisabled();
+    page.note("Sprint and tap Stunt while turning the view to roll. Turn harder to roll faster.");
+    page.note("For a loop, hold Jump to glide, then pull the view past 50 degrees. Release while inverted to roll upright.");
+    page.note("Select a binding to change it. Jump and Sprint follow Skyrim's controls. In a wingbeat sprint, hold Descend to dive without moving the camera. Exit Flight releases you into a fall.");
 }
 }
 bool settingsMenuOpen() {
@@ -284,29 +417,36 @@ void registerSettingsMenu(const Configuration& initial,ApplyMenuSettings apply,A
     if(!module){SKSE::log::info("SKSE Menu Framework is not loaded; Wingflight uses INI settings");return;}
     const char* required[]={"AddSectionItem","GetMainWindow","RegisterInpoutEvent","UnregisterInputEvent",
         "SetHotkeyEnabled","IsHotkeyEnabled","igSliderFloat","igCheckbox","igButton","igTextV","igTextWrappedV",
-        "igSameLine","igSeparator","igBeginDisabled","igEndDisabled","igIsItemHovered","igSetTooltipV","igPushID_Str","igPopID"};
+        "igCombo_Str_arr","igSameLine","igSeparator","igBeginDisabled","igEndDisabled","igIsItemHovered","igSetTooltipV","igPushID_Str","igPopID"};
     for(const auto name:required)if(!GetProcAddress(module,name)) {
         SKSE::log::warn("SKSE Menu Framework lacks {}; menu skipped, INI remains available",name);return;
     }
+    menu::styled=menu::supportsPanel(module);
+    menu::fontLookup=GetProcAddress(module,"igGetFont")&&GetProcAddress(module,"ImFont_FindGlyphNoFallback");
+    menu::preferChinese.store(initial.chineseInterface);
+    sidebarChinese=initial.chineseInterface && menu::fontLookup;
+    if(!menu::styled)SKSE::log::info("Wingflight panel using basic menu controls");
     mainWindow=reinterpret_cast<MainWindow>(GetProcAddress(module,"GetMainWindow"));
     draft=initial;applySettings=std::move(apply);applyAppearanceSettings=std::move(appearance);
     SKSEMenuFramework::SetSection("Wingflight");
-    SKSEMenuFramework::AddSectionItem("Flight",renderFlight);
-    SKSEMenuFramework::AddSectionItem("NPC Flight",renderNPCFlight);
-    SKSEMenuFramework::AddSectionItem("Wing Appearance",renderAppearance);
-    bool customMenu=true;
-    for(const auto name:{"igTextUnformatted","igNewLine","igPushID_Int"})if(!GetProcAddress(module,name)){
-        customMenu=false;SKSE::log::warn("Custom Wings panel unavailable: SKSE Menu Framework lacks {}; registration INIs remain available",name);}
-    if(customMenu)SKSEMenuFramework::AddSectionItem("Custom Wings",renderWingRegistrationMenu);
-    SKSEMenuFramework::AddSectionItem("Free Flight",renderFree);
-    SKSEMenuFramework::AddSectionItem("Stamina",renderStamina);
-    SKSEMenuFramework::AddSectionItem("Jump",renderJump);
-    SKSEMenuFramework::AddSectionItem("Lower Body",renderLowerBody);
-    SKSEMenuFramework::AddSectionItem("Collision",renderCollision);
-    SKSEMenuFramework::AddSectionItem("Controls",renderControls);
+    // Menu Framework stores paths at registration and has no rename API.
+    const auto add=[](const char* title,SKSEMenuFramework::Model::RenderFunction render){
+        SKSEMenuFramework::AddSectionItem(menu::translate(title,sidebarChinese),render);
+    };
+    add("Flight",renderFlight);
+    add("NPC Flight",renderNPCFlight);
+    add("Wing Appearance",renderAppearance);
+    add("Wing Steering",renderWingSteering);
+    const bool customMenu=GetProcAddress(module,"igPushID_Int")!=nullptr;
+    if(customMenu)add("Custom Wings",renderWingRegistrationMenu);
+    else SKSE::log::warn("Custom Wings panel unavailable: SKSE Menu Framework lacks igPushID_Int. Registration INIs remain available");
+    add("Jump",renderJump);
+    add("Lower Body",renderLowerBody);
+    add("Collision",renderCollision);
+    add("Controls",renderControls);
     captureInput=std::make_unique<SKSEMenuFramework::Model::InputEvent>(onInput);
     registered.store(true,std::memory_order_release);
-    SKSEMenuFramework::AddSectionItem("Logging",renderLogging);
-    SKSE::log::info("Registered Wingflight Mod Control Panel: Flight, NPC Flight, Wing Appearance, Custom Wings available={}, Free Flight, Stamina, Jump, Lower Body, Collision, Controls, Logging",customMenu);
+    add("Logging",renderLogging);
+    SKSE::log::info("Registered Wingflight Mod Control Panel: Flight (including automatic wingbeats and stamina), NPC Flight, Wing Appearance, Wing Steering, Custom Wings available={}, Jump, Lower Body, Collision, Controls, Logging",customMenu);
 }
 }

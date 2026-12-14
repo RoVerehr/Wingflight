@@ -1,12 +1,15 @@
 #include "flight_pose.hpp"
+#include "callback_slot.hpp"
 #include "logging.hpp"
 #include "flight_pose_policy.hpp"
 #include "body_callsite.hpp"
 #include "runtime_support.hpp"
 #include "runtime_callable.hpp"
 #include "lower_body_policy.hpp"
+#include "lower_body.hpp"
 #include "OpenAnimationReplacerAPI-Animations.h"
 #include "actor_flight.hpp"
+#include "directional_flight_pose.hpp"
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
@@ -46,6 +49,38 @@ bool eligible(const RE::hkbContext& c){
     return selected(c)&&gate&&gate(RE::PlayerCharacter::GetSingleton());
 }
 pose::TransitionTiming transitionTiming;
+std::atomic_bool playerMoving{};
+DirectionalFlightPose directionalPose;
+struct PlayerPoseGenerate {
+    static void thunk(const RE::hkbStateMachine* machine,const RE::hkbContext& ctx,
+        const RE::hkbGeneratorOutput** children,RE::hkbGeneratorOutput& output,float timeOffset){
+        original(machine,ctx,children,output,timeOffset);
+        if(timeOffset!=0||!directionalPose.owns(ctx.character))return;
+        const auto graph=ctx.character->behaviorGraph.get();
+        const auto root=graph?graph->rootGenerator.get():nullptr;
+        if(!root)return;
+        const auto rootName=root->name.c_str(),nodeName=machine->name.c_str();
+        if(rootName!=nodeName&&(!rootName||!nodeName||std::strcmp(rootName,nodeName)!=0))return;
+        // Nested state machines can have the same display name. Only the
+        // active clone of the top-level generator produces the final body pose.
+        if(root!=machine){
+            const auto active=graph->activeNodes;
+            if(!active||std::none_of(active->begin(),active->end(),[&](const auto& n){
+                return n.nodeTemplate==root&&n.nodeClone==machine;
+            }))return;
+        }
+        directionalPose.generate(ctx.character,output);
+    }
+    static inline REL::Relocation<decltype(thunk)> original;
+    static void install(){
+        REL::Relocation<std::uintptr_t> table{RE::VTABLE_hkbStateMachine[0]};
+        constexpr unsigned slot=0x17; // hkbGenerator::generate(context, children, output, timeOffset)
+        if(!runtime::checkedSlot(table.address(),slot,thunk)){
+            SKSE::log::warn("Flight direction blending unavailable: state machine generate target is not callable");return;
+        }
+        original=table.write_vfunc(slot,thunk);
+    }
+};
 // Owned here so corresponding source does not depend on private CommonLib
 // additions. Havok 2010's blending transition layout is the same in SE/AE.
 struct FlightTransition : RE::hkbGenerator {
@@ -61,7 +96,7 @@ struct FlightTransition : RE::hkbGenerator {
 static_assert(offsetof(FlightTransition,duration)==0x50);
 static_assert(offsetof(FlightTransition,fromGenerator)==0x60);
 static_assert(offsetof(FlightTransition,timeRemaining)==0x80);
-struct TransitionRecord {const RE::hkbCharacter* character{};float original{},seconds{};};
+struct TransitionRecord {const RE::hkbCharacter* character{};float original{},seconds{};bool playerSprintExit{};};
 std::mutex transitionLock;
 std::unordered_map<FlightTransition*,TransitionRecord> transitions;
 std::atomic_uint transitionSamples{};
@@ -72,11 +107,17 @@ struct NativeTransitionActivate {
         // Transition templates can be shared between characters. Only edit the
         // owned actor's runtime clone, and never change on-disk behavior resources.
         if(effect&&eligible(context)){
-            const float seconds=pose::transitionSeconds(nodeName(effect),nodeName(effect->fromGenerator),nodeName(effect->toGenerator),transitionTiming);
+            const auto name=nodeName(effect),from=nodeName(effect->fromGenerator),to=nodeName(effect->toGenerator);
+            float configured=pose::transitionSeconds(name,from,to,transitionTiming);
+            if(name=="moveStartTransition"&&directionalPose.owns(context.character))
+                configured=pose::directionSeconds(configured);
+            const bool playerExit=pose::sprintReturn(name,from,to)&&std::any_of(characters.begin(),characters.end(),
+                [&](const auto& character){return context.character&&character.load()==context.character;});
+            const float seconds=playerExit?pose::sprintStopSeconds(configured,effect->duration,playerMoving.load()):configured;
             if(seconds>0&&effect->cloneState==RE::hkbNode::CloneState::kClone&&std::isfinite(effect->duration)&&effect->duration>=0){
                 std::lock_guard guard(transitionLock);
                 if(transitions.size()<1024){
-                    transitions[effect]={context.character,effect->duration,seconds};
+                    transitions[effect]={context.character,effect->duration,seconds,playerExit};
                     if(logging::detailed()&&transitionSamples.fetch_add(1)<32)SKSE::log::debug("Flight native blend: effect={} from={} to={} seconds={:.3f}->{:.3f}",nodeName(effect),nodeName(effect->fromGenerator),nodeName(effect->toGenerator),effect->duration,seconds);
                     if(effect->duration>0&&effect->timeRemaining>0){
                         const float ratio=seconds/effect->duration;
@@ -99,6 +140,15 @@ struct NativeTransitionUpdate {
             if(auto it=transitions.find(effect);it!=transitions.end()){
                 if(it->second.character!=context.character)transitions.erase(it);
                 else if(wanted){
+                    auto& record=it->second;
+                    if(record.playerSprintExit){
+                        const float seconds=pose::sprintStopSeconds(record.seconds,record.original,playerMoving.load());
+                        if(seconds<record.seconds){
+                            const float ratio=seconds/record.seconds;
+                            effect->timeRemaining*=ratio;effect->timeInTransition*=ratio;
+                            record.seconds=seconds;
+                        }
+                    }
                     // The graph's variable binding may write duration each frame.
                     effect->duration=it->second.seconds;
                 }else{
@@ -128,14 +178,10 @@ struct NativeTransitionDeactivate {
 };
 void installNativeTransitions(){
     REL::Relocation<std::uintptr_t> table{RE::VTABLE_hkbBlendingTransitionEffect[0]};
-    if(!runtimeReadable(reinterpret_cast<void*>(table.address()),8*8)){
-        SKSE::log::error("Flight native blend hook unavailable: unreadable vtable; native timings retained");return;
-    }
-    for(auto slot:{4u,5u,7u}){
-        const auto address=*reinterpret_cast<const std::uintptr_t*>(table.address()+8*slot);
-        if(!runtime::executableMemory(address)){
-            SKSE::log::error("Flight native blend hook unavailable: slot={} target={:X} is not callable; native timings retained",slot,address);return;
-        }
+    if(!runtime::checkedSlot(table.address(),4,NativeTransitionActivate::thunk)||
+       !runtime::checkedSlot(table.address(),5,NativeTransitionUpdate::thunk)||
+       !runtime::checkedSlot(table.address(),7,NativeTransitionDeactivate::thunk)){
+        SKSE::log::error("Flight native blend hook unavailable: invalid or recursive callback");return;
     }
     NativeTransitionActivate::original=table.write_vfunc(4,NativeTransitionActivate::thunk);
     NativeTransitionUpdate::original=table.write_vfunc(5,NativeTransitionUpdate::thunk);
@@ -169,7 +215,7 @@ void loadDefaults(RE::hkbCharacterStringData* data,RE::hkbAnimationBindingSet* b
         std::lock_guard guard(registrationLock);
         if(auto it=registrations.find(data);it!=registrations.end()){
             // OAR has registered conditional custom files against these indices.
-            // Keep FAR as the base so a custom file's conditions are respected;
+            // The base must be unconditional so a custom file's conditions are respected;
             // loading that custom file as the base would bypass its conditions.
             for(unsigned mode=0;mode<3;++mode){
                 const auto index=it->second.indices[mode];
@@ -189,6 +235,9 @@ struct Saved {
     float cropStart{},cropEnd{},start{},speed{},duration{};
     RE::hkbClipGenerator::PlaybackMode mode{};
     RE::hkRefPtr<RE::hkbClipTriggerArray> triggers,originalTriggers;
+    std::uint16_t observedDirectionIndex{0xffff};
+    const RE::hkaAnimationBinding* observedBinding{};
+    bool directionSource{};
 };
 std::mutex lock;
 std::unordered_map<RE::hkbClipGenerator*,Saved> saved;
@@ -244,8 +293,10 @@ bool currentPoseBinding(RE::hkbClipGenerator* p,const RE::hkbContext& c,unsigned
     return accepted;
 }
 }
-void initializeFlightPose(FlightPoseGate g,FlightPoseMode){gate=g;}
+void initializeFlightPose(FlightPoseGate g,FlightPoseMode){gate=g;directionalPose.loadAssets();}
+bool usesDirectionalFlightBank(){return directionalPose.tracksDirectionalBank();}
 void configureFlightPoseTransitions(pose::TransitionTiming timing){transitionTiming=timing;}
+void setFlightPoseMovementInput(bool moving){playerMoving.store(moving);}
 bool flightPoseReady(){return loaderInstalled.load();}
 void installFlightPoseLoader(){
     if(loaderInstalled)return;
@@ -267,7 +318,7 @@ void installFlightPoseLoader(){
     });
     bool missing{};
     for(unsigned mode=0;mode<2;++mode)if(fallbackPaths[mode].empty()){
-        SKSE::log::error("Flight pose loader disabled: slot={} required FAR resource={} missing; install and enable Flying Animations - Resource",pose::slots[mode],pose::resources[mode]);
+        SKSE::log::error("Flight pose loader disabled: slot={} missing base clip {} and legacy fallback {}",pose::slots[mode],pose::basePoses[mode],pose::resources[mode]);
         missing=true;
     }
     if(missing)return;
@@ -297,10 +348,12 @@ void installFlightPoseLoader(){
     if(call.size==5)trampoline.write_call<5>(site,load);else trampoline.write_call<6>(site,load);
     loaderInstalled=true;
     installNativeTransitions();
+    PlayerPoseGenerate::install();
     SKSE::log::info("Single-file flight pose loader installed: runtime={} site={:X} chainedTarget={:X}; private trampoline; OAR keeps conditional selection",runtimeName(),site,destination);
 }
-void prepareFlightPose(RE::PlayerCharacter* player,bool enabled){
+void prepareFlightPose(RE::PlayerCharacter* player,bool enabled,float dt,float worldX,float worldY,bool fast,bool directional,steering::BodyAction action,pose::TravelInput travel){
     std::size_t i=0;
+    bool boundDirection=false;
     if(enabled&&player&&loaderInstalled){
         RE::BSTSmartPointer<RE::BSAnimationGraphManager> manager;
         if(player->GetAnimationGraphManager(manager)&&manager){
@@ -309,21 +362,41 @@ void prepareFlightPose(RE::PlayerCharacter* player,bool enabled){
                 const auto name=legs::canonical(graph->projectName.c_str()?graph->projectName.c_str():"");
                 auto& character=graph->characterInstance;
                 auto data=character.setup&&character.setup->data?character.setup->data->stringData.get():nullptr;
-                if(pose::graph(name)&&slotIndex(data)!=0xffff)characters[i++]=&character;
+                if(pose::graph(name)&&slotIndex(data)!=0xffff){
+                    characters[i++]=&character;
+                    if(!boundDirection&&player->AsActorState()->GetWeaponState()==RE::WEAPON_STATE::kSheathed&&
+                        RE::PlayerCamera::GetSingleton()&&RE::PlayerCamera::GetSingleton()->IsInThirdPerson()&&
+                        gate&&gate(player)){
+                        const auto yaw=player->GetAngleZ();
+                        const float c=std::cos(yaw),s=std::sin(yaw);
+                        const auto base=player->GetActorBase();
+                        directionalPose.prepare(&character,dt,transitionTiming,directional&&base,
+                            worldX*c-worldY*s,worldX*s+worldY*c,playerMoving.load(),fast,base?action:steering::BodyAction{},travel,yaw,
+                            base&&base->IsFemale(),base?stuntBodySnapshot():stunt::Pose{});
+                        boundDirection=true;
+                    }
+                }
             }
         }
     }
+    if(!boundDirection)directionalPose.prepare(nullptr,0,transitionTiming);
     while(i<characters.size())characters[i++]=nullptr;
 }
 void beforeFlightPoseActivate(RE::hkbClipGenerator* p,const RE::hkbContext& c){
     if(!p||!p->animationName.c_str()||outgoingCopy(p,c))return;
     const bool wanted=eligible(c);
-    auto nativeMode=pose::nativeMode(legs::canonical(p->animationName.c_str()));
+    int nativeMode=-1;
     {
         std::lock_guard guard(lock);
         if(auto it=saved.find(p);it!=saved.end()&&same(it->second,p,c))nativeMode=static_cast<int>(it->second.modeIndex);
     }
-    if(nativeMode<0)return;
+    std::string path;
+    if(nativeMode<0){
+        if(!wanted)return;
+        path=legs::canonical(p->animationName.c_str());
+        nativeMode=pose::nativeMode(path);
+        if(nativeMode<0)return;
+    }
     const auto mode=static_cast<unsigned>(nativeMode);
     const bool correctBinding=wanted&&currentPoseBinding(p,c,mode);std::lock_guard guard(lock);
     if(auto it=saved.find(p);it!=saved.end()){
@@ -337,8 +410,8 @@ void beforeFlightPoseActivate(RE::hkbClipGenerator* p,const RE::hkbContext& c){
             return;
         }
     }
-    auto path=legs::canonical(p->animationName.c_str());
     if(!wanted)return;
+    if(path.empty())path=legs::canonical(p->animationName.c_str());
     auto data=strings(c);const auto target=slotIndex(data,mode);if(target==0xffff)return;
     if(saved.size()>=4096){SKSE::log::error("Single-file flight pose: backup capacity reached; clip={} entries={}",p->name.c_str(),saved.size());return;}
     auto native=p->animationBindingIndex;
@@ -358,6 +431,8 @@ void afterFlightPoseActivate(RE::hkbClipGenerator* p,const RE::hkbContext& c){
         // Locomotion's timed landing/sprint triggers cannot end an owned flight loop.
         // Combat generators never enter this route.
         p->triggers=nullptr;p->originalTriggers=nullptr;
+        if(it->second.modeIndex==1)
+            directionalPose.movementBinding(c.character,p->animationBindingIndex);
         if(logging::detailed()&&activatedPoseSamples.fetch_add(1)<32)
             SKSE::log::debug("Flight pose activated: clip={} mode={} index={} path={} graphOwned={} marker={:X} binding={:X}",
                 p->name.c_str(),pose::modes[it->second.modeIndex],p->animationBindingIndex,playing(p,c),graphOwnsClip(p,c),p->userData,reinterpret_cast<std::uintptr_t>(p->binding));
@@ -373,11 +448,34 @@ void afterFlightPoseDeactivate(RE::hkbClipGenerator* p,const RE::hkbContext& c){
 }
 void updateFlightPose(RE::hkbClipGenerator* p,const RE::hkbContext& c){
     if(!p||!p->animationName.c_str()||outgoingCopy(p,c))return;
-    const bool want=eligible(c);bool aliased{},motion{};
+    const bool want=eligible(c);bool aliased{},readSource{},observeSource{},authored{};
     {std::lock_guard guard(lock);if(auto it=saved.find(p);it!=saved.end()&&same(it->second,p,c)){
-        aliased=true;motion=true;
-    }else motion=pose::nativeMode(legs::canonical(p->animationName.c_str()))>=0;}
-    if(!motion||(!aliased&&!selected(c))||!p->animationControl)return;
+        aliased=true;
+        if(it->second.modeIndex==1&&directionalPose.owns(c.character)&&p->binding&&p->binding->animation){
+            auto& savedClip=it->second;
+            readSource=savedClip.observedDirectionIndex!=p->animationBindingIndex||savedClip.observedBinding!=p->binding;
+            observeSource=true;authored=savedClip.directionSource;
+        }
+    }}
+    // Inactive characters still need their previously substituted clips restored.
+    if(!p->animationControl||(!aliased&&(!want||pose::nativeMode(legs::canonical(p->animationName.c_str()))<0)))return;
+    if(observeSource&&want&&p->animationControl){
+        if(readSource){
+            // OAR may lock its own clip registry. Do not hold our backup-map lock across its call.
+            const auto info=oar->GetCurrentReplacementAnimationInfo(p);
+            const auto logical=info.animationPath.c_str()?legs::canonical(info.animationPath.c_str()):std::string{};
+            const auto path=logical.empty()?playing(p,c):logical;
+            authored=pose::directionFile(path,true)||pose::directionFile(path,false)||
+                (logical.empty()&&fallbackPaths[1]==pose::resources[1]&&p->animationBindingIndex==slotIndex(strings(c),1));
+            std::lock_guard guard(lock);
+            if(auto it=saved.find(p);it!=saved.end()&&same(it->second,p,c)){
+                it->second.observedDirectionIndex=p->animationBindingIndex;it->second.observedBinding=p->binding;
+                it->second.directionSource=authored;
+            }
+        }
+        const float length=p->binding->animation->duration;
+        directionalPose.observeMovement(c.character,authored,length>0?p->localTime/length:0.f);
+    }
     // Only attach/detach the flight binding when ownership changes (takeoff,
     // drawing a weapon, landing). Never restart clips for a body-pose change:
     // idle/run/sprint nodes and OAR own both sides of their transitions.

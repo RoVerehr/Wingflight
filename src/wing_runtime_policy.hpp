@@ -35,6 +35,23 @@ struct Sample {
     float scale{1};
 };
 static_assert(sizeof(Sample)==0x20);
+inline Sample strokeAmplitude(Sample pose,legs::Quaternion center,float gain){
+    const auto q=flutter::scale(center,{pose.qx,pose.qy,pose.qz,pose.w},gain);
+    pose.w=q.w;pose.qx=q.x;pose.qy=q.y;pose.qz=q.z;
+    return pose;
+}
+// Continue the authored recovery from the held brake pose. The starting
+// correction is constant, so it can decay without sampling a second cycle.
+inline Sample continueFrom(Sample pose,const Sample& anchor,const Sample& held,float weight){
+    const auto delta=legs::multiply({held.qx,held.qy,held.qz,held.w},{-anchor.qx,-anchor.qy,-anchor.qz,anchor.w});
+    const auto q=legs::multiply(legs::blend({},delta,weight),{pose.qx,pose.qy,pose.qz,pose.w});
+    pose.w=q.w;pose.qx=q.x;pose.qy=q.y;pose.qz=q.z;
+    pose.x+=(held.x-anchor.x)*weight;
+    pose.y+=(held.y-anchor.y)*weight;
+    pose.z+=(held.z-anchor.z)*weight;
+    pose.scale*=std::lerp(1.f,held.scale/anchor.scale,weight);
+    return pose;
+}
 inline bool channel(float f){return std::isfinite(f)&&f!=-std::numeric_limits<float>::max();}
 inline Sample validSample(Sample value,const Sample& reference,const void* context=nullptr) {
     if(!channel(value.x)||!channel(value.y)||!channel(value.z)){

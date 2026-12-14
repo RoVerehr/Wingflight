@@ -20,12 +20,12 @@ inline constexpr std::array sprintIdleSlots{
     SprintIdleSlot{"animations/staffrightleft_sprint.hkx","animations/staff_idle.hkx"},
     SprintIdleSlot{"animations/torch_sprintforward.hkx","animations/tor_idle.hkx"}
 };
+inline bool firstPersonIdleProject(std::string_view project){
+    return project.find("firstperson")!=std::string_view::npos || project.find("1stperson")!=std::string_view::npos;
+}
 inline bool thirdPersonIdleProject(std::string_view canonicalProject,bool maleIdle,bool femaleIdle,bool flatIdle){
     // Gender belongs to the character project, not the shared behavior XML.
-    // FirstPerson has weapon idle/sprint slots too and must remain excluded.
-    return canonicalProject.find("firstperson")==std::string_view::npos
-        &&canonicalProject.find("1stperson")==std::string_view::npos
-        &&(maleIdle||femaleIdle||flatIdle);
+    return !firstPersonIdleProject(canonicalProject)&&(maleIdle||femaleIdle||flatIdle);
 }
 inline std::array<std::string_view,3> nativeSlotCandidates(std::string_view path){
     if(path=="animations/male/mt_idle.hkx")return {path,"animations/female/mt_idle.hkx","animations/mt_idle.hkx"};
@@ -49,11 +49,21 @@ inline std::string_view sprintIdleSlot(std::string_view canonicalPath){
     for(const auto& slot:sprintIdleSlots)if(slot.sprint==canonicalPath)return slot.idle;
     return {};
 }
+inline std::string_view firstPersonSprintIdleSlot(std::string_view path,std::string_view node){
+    // The camera clip and the readied fists use the same sprint asset. Keep
+    // the camera on the base idle and give the separate fist branch its idle.
+    if(path=="animations/mt_sprintforward.hkx"&&node=="h2h_sprint_pose")return "animations/h2h_idle.hkx";
+    if(path=="animations/dw_sprintforwardsword.hkx")return "animations/dw1hm1hmidle.hkx";
+    // The first-person sprint clip itself carries the spell-ready hands.
+    // Keep its binding and hold a pose, since the base idle hides both hands.
+    // The saved slot outlives the caller's normalized path.
+    constexpr std::string_view magic="animations/magic_sprintforward.hkx";
+    if(path==magic)return magic;
+    if(path.starts_with("animations/male/")||path.starts_with("animations/female/"))return {};
+    return sprintIdleSlot(path);
+}
 // OAR's temporary blending copies use userData 0xC. Do not redirect or restart
 // those, or a retained outgoing pose could become the incoming idle abruptly.
-inline bool routeSprintIdle(bool playerThirdPerson,bool armedIdle,bool supportedSlot,bool blendingCopy){
-    return playerThirdPerson&&armedIdle&&supportedSlot&&!blendingCopy;
-}
 inline bool restartSprintClip(bool aliased,bool wanted,bool active,bool blendingCopy){
     return active&&!blendingCopy&&aliased!=wanted;
 }

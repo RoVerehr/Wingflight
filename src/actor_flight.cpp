@@ -1,4 +1,5 @@
 #include "wing_audio.hpp"
+#include "callback_slot.hpp"
 #include "wing_models.hpp"
 #include "actor_flight.hpp"
 #include "temporary_wing_creation.hpp"
@@ -104,8 +105,8 @@ void installGraphGate(RE::Actor* actor){
     const auto holder=static_cast<RE::IAnimationGraphManagerHolder*>(actor);
     const auto table=*reinterpret_cast<const std::uintptr_t*>(holder);
     std::lock_guard guard(graphHookLock);if(graphHooks.contains(table))return;
-    const auto previous=*reinterpret_cast<std::uintptr_t*>(table+sizeof(void*));
-    if(!runtime::executableMemory(previous)){diagnostic::report("npc.graph-event-hook-unavailable","keep native graph events",actor);return;}
+    const auto previous=runtime::checkedSlot(table,1,graphEvent);
+    if(!previous){diagnostic::report("npc.graph-event-hook-unavailable","keep native graph events",actor);return;}
     REL::Relocation<std::uintptr_t> vtable{table};graphHooks[table]=reinterpret_cast<Notify>(vtable.write_vfunc(1,graphEvent));
     SKSE::log::info("NPC graph event handoff installed: vtable={:X} chainedTarget={:X}; only owned NPC jump/fall/landing events",table,previous);
 }
@@ -113,8 +114,8 @@ void installChannels(RE::Actor* actor){
     const auto functor=actor->AsIPostAnimationChannelUpdateFunctor();
     const auto table=*reinterpret_cast<const std::uintptr_t*>(functor);
     std::lock_guard guard(channelHookLock);if(channelHooks.contains(table))return;
-    const auto previous=*reinterpret_cast<std::uintptr_t*>(table+sizeof(void*));
-    if(!runtime::executableMemory(previous)){diagnostic::report("npc.animation-channels-unavailable","keep native channel update",actor);return;}
+    const auto previous=runtime::checkedSlot(table,1,npcChannels);
+    if(!previous){diagnostic::report("npc.animation-channels-unavailable","keep native channel update",actor);return;}
     REL::Relocation<std::uintptr_t> vtable{table};channelHooks[table]=reinterpret_cast<Channels>(vtable.write_vfunc(1,npcChannels));
     SKSE::log::info("NPC pre-evaluation animation channels installed: vtable={:X} chainedTarget={:X}",table,previous);
 }
@@ -145,6 +146,7 @@ struct ActorFlight : std::enable_shared_from_this<ActorFlight> {
     std::atomic_uint spellAimFallbacks{};
     unsigned reportedSpellAimFallbacks{};
     const WingProfile* profile{};
+    std::shared_ptr<const WingProfile> registration;
     RE::ActiveEffect* effect{}; // Identity only; reacquired from the actor every update.
     RE::NiPointer<RE::ModelReferenceEffect> temporaryWing;
     std::shared_ptr<const TemporaryWingChoice> temporaryChoice;
@@ -224,8 +226,8 @@ void spellAimTarget(void* provider,const RE::hkbContext& context,bool& hasTarget
 void installSpellAimTarget(){
     if(originalSpellAimTarget)return;
     REL::Relocation<std::uintptr_t> table{RE::VTABLE_BSDirectAtModifierInterface[0]};
-    const auto previous=*reinterpret_cast<const std::uintptr_t*>(table.address()+sizeof(void*));
-    if(!runtime::executableMemory(previous)){
+    const auto previous=runtime::checkedSlot(table.address(),1,spellAimTarget);
+    if(!previous){
         SKSE::log::error("NPC spell aim bridge unavailable: native DirectAt target provider is not callable; vtable={:X} target={:X}; flight movement remains available",table.address(),previous);return;
     }
     originalSpellAimTarget=reinterpret_cast<SpellAimTargetProvider>(previous);
@@ -658,7 +660,7 @@ void stop(ActorFlight& s,RE::Actor* a,const char* reason,bool landed=false){
     if(a){prepareActorFlightPose(a,false);if(safe(a)&&s.body.get()==a->Get3D(false)){
         publish(a,false);if(landed)a->NotifyAnimationGraph("JumpLand");else if(supported(a->GetCharController()))a->NotifyAnimationGraph("JumpLandEnd");}}
     releaseLevitation(s,a);
-    s.body.reset();s.effect=nullptr;s.profile=nullptr;s.blend=0;s.sound.reset();s.fastSound.reset();s.flutterSound.reset();
+    s.body.reset();s.effect=nullptr;s.profile=nullptr;s.registration.reset();s.blend=0;s.sound.reset();s.fastSound.reset();s.flutterSound.reset();
     if(was)SKSE::log::debug("NPC flight ended: actor={:08X} reason={}",a?a->GetFormID():0,reason);
 }
 void bindContinuous(ActorFlight& s,WingMatch match){
@@ -681,7 +683,7 @@ bool bind(ActorFlight& s,RE::Actor* a,WingMatch match){
     else if(match.profile->continuousFlight){bindContinuous(s,match);const auto graphs=s.wingGraphs.load();if(!graphs||graphs->empty())return false;}
     else if(match.profile->nativeVampire){if(!s.nativeWings.prepare(a).found)return false;}
     else if(!match.profile->nativeVampire){const auto visual=s.visual.prepare(match);if(!visual.found)return false;}
-    s.controller.reset(a->GetCharController());s.body.reset(a->Get3D(false));s.profile=match.profile;s.effect=match.effect;s.bound=true;
+    s.controller.reset(a->GetCharController());s.body.reset(a->Get3D(false));s.profile=match.profile;s.registration=match.registration;s.effect=match.effect;s.bound=true;
     s.flapBlend.reset(1);s.fastBlend.reset(0);
     acquireMovementControl(s,a);
     installGraphGate(a);
@@ -754,7 +756,7 @@ void update(ActorFlight& s,RE::Actor* a,float dt){
     if(s.bound&&registeredWing(s.profile)&&registeredWing(match.profile)&&s.profile!=match.profile
         &&s.profile->registrationFile==match.profile->registrationFile&&s.profile->wingTemplate==match.profile->wingTemplate
         &&s.profile->rootNode==match.profile->rootNode&&s.profile->leftRoots==match.profile->leftRoots&&s.profile->rightRoots==match.profile->rightRoots){
-        s.profile=match.profile;
+        s.profile=match.profile;s.registration=match.registration;
         s.powerSound=match.profile->flapSoundID?RE::TESDataHandler::GetSingleton()->LookupForm<RE::BGSSoundDescriptorForm>(match.profile->flapSoundID,match.profile->soundPlugin):nullptr;
         s.cruiseSound=match.profile->fastSoundID?RE::TESDataHandler::GetSingleton()->LookupForm<RE::BGSSoundDescriptorForm>(match.profile->fastSoundID,match.profile->soundPlugin):nullptr;
         s.spreadSound=match.profile->spreadSoundID?RE::TESDataHandler::GetSingleton()->LookupForm<RE::BGSSoundDescriptorForm>(match.profile->spreadSoundID,match.profile->soundPlugin):nullptr;
@@ -1136,8 +1138,9 @@ void initializeActorFlight(const Configuration& cfg,Wings& wings){
         if(wayfarer&&wayfarer->GetVersion()!=1){wayfarer=nullptr;SKSE::log::warn("Walk With Me interface version unavailable; native follow intent remains enabled");}
     }
     REL::Relocation<std::uintptr_t> actor{RE::VTABLE_Actor[0]},character{RE::VTABLE_Character[0]};
-    const auto a=*reinterpret_cast<std::uintptr_t*>(actor.address()+0xAD*8),c=*reinterpret_cast<std::uintptr_t*>(character.address()+0xAD*8);
-    if(!runtime::executableMemory(a)||!runtime::executableMemory(c)){SKSE::log::error("NPC flight disabled: Actor/Character Update is not callable");return;}
+    const auto a=runtime::checkedSlot(actor.address(),0xAD,ActorUpdate<false>::thunk);
+    const auto c=runtime::checkedSlot(character.address(),0xAD,ActorUpdate<true>::thunk);
+    if(!a||!c){SKSE::log::error("NPC flight disabled: Actor/Character Update is not callable");return;}
     ActorUpdate<false>::original=actor.write_vfunc(0xAD,ActorUpdate<false>::thunk);
     ActorUpdate<true>::original=character.write_vfunc(0xAD,ActorUpdate<true>::thunk);
     installSpellAimTarget();
@@ -1190,8 +1193,11 @@ void updateActorFlightLeader(RE::PlayerCharacter* p,float dt,bool playerFlying,b
                     ||providers->hasWingSource(a))return RE::BSContainer::ForEachResult::kContinue;
                 bool graph{};if(!a->GetGraphVariableBool("Wingflight_IsFlying",graph))return RE::BSContainer::ForEachResult::kContinue;
             }
-            if(actors.size()>=settings->actors.maxActors){diagnostic::report("npc.flight-capacity","retain native AI for excess actors",a,{},static_cast<double>(actors.size()),settings->actors.maxActors);return RE::BSContainer::ForEachResult::kContinue;}
-            auto s=std::make_shared<ActorFlight>();s->actor=a->GetHandle();s->id=id;s->following=s->seen=true;s->followReason=observation.decision.reason;s->slot=static_cast<unsigned>(actors.size());
+            if(actors.size()>=settings->actors.maxActors||actors.size()>=64){diagnostic::report("npc.flight-capacity","retain native AI for excess actors",a,{},static_cast<double>(actors.size()),settings->actors.maxActors);return RE::BSContainer::ForEachResult::kContinue;}
+            auto s=std::make_shared<ActorFlight>();s->actor=a->GetHandle();s->id=id;s->following=s->seen=true;s->followReason=observation.decision.reason;
+            std::uint64_t occupied{};
+            for(const auto& [_,member]:actors)occupied|=std::uint64_t{1}<<member->slot;
+            s->slot=aerial::freeFormationSlot(occupied);
             const auto package=a->GetCurrentPackage();s->managedIntent=package&&std::find(wwmTravel.begin(),wwmTravel.end(),package)!=wwmTravel.end();
             const float separation=settings->actors.followDistance*RE::bhkWorld::GetWorldScale();
             s->goal=s->followGoal=aerial::add(leaderGoal,aerial::formationOffset(s->slot,formationYaw,separation));

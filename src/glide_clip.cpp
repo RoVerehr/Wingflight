@@ -1,4 +1,5 @@
 #include "glide_clip.hpp"
+#include "callback_slot.hpp"
 #include "logging.hpp"
 #include "glide_clip_policy.hpp"
 #include "lower_body.hpp"
@@ -77,6 +78,11 @@ void setGlideClipGuard(RE::PlayerCharacter* player,bool enabled) {
 }
 void installGlideClipGuard(){
     REL::Relocation<std::uintptr_t> table{RE::VTABLE_hkbClipGenerator[0]};
+    if(!runtime::checkedSlot(table.address(),4,ClipActivate::thunk)||
+       !runtime::checkedSlot(table.address(),5,ClipUpdate::thunk)||
+       !runtime::checkedSlot(table.address(),7,ClipDeactivate::thunk)){
+        SKSE::log::error("Flight clip callbacks unavailable: invalid or recursive slot. Native clip chain retained");return;
+    }
     ClipActivate::original=table.write_vfunc(4,ClipActivate::thunk);
     ClipUpdate::original=table.write_vfunc(5,ClipUpdate::thunk);
     ClipDeactivate::original=table.write_vfunc(7,ClipDeactivate::thunk);

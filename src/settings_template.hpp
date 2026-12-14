@@ -1,12 +1,12 @@
 #pragma once
 #include <string_view>
 namespace wingflight {
-inline constexpr std::string_view settingsTemplate = R"WF_INI(; Wingflight configuration schema 0.4.5-2.
+inline constexpr std::string_view settingsTemplate = R"WF_INI(; Wingflight configuration schema 1.0.
 ; Player settings: Data/SKSE/Plugins/Wingflight/Settings.ini (normally MO2 Overwrite).
 ; First startup imports Wingflight.ini; later startups use only the player file.
 ; Startup preserves recognized values, adds new keys and removes obsolete keys.
 ; Migrated player files are backed up beside Settings.ini; the shipped INI is unchanged.
-; Mod Control Panel: Flight, NPC Flight, FreeFlight, Stamina, Jump, Lower Body tuning and controls apply/save live.
+; The Flight panel includes automatic wingbeat impulse and cost, manual wingbeat cost and stamina drain.
 ; Other settings remain startup-only. External INI edits still require a restart.
 ; Wingflight: original provider wings are sampled and blended at runtime.
 [WingAppearance]
@@ -28,6 +28,9 @@ Enabled=1
 ; Includes distinct lower-body clip paths (max 256 per launch) for LowerBodyExceptions.txt.
 ; Replaces the old DiagnosticSamples switch; its old value is intentionally retired.
 DetailedLogging=0
+; Wingflight panel only: 0 English, 1 Simplified Chinese. Change under Controls.
+; Use a Chinese font in SKSE Menu Framework. Sidebar names update on restart.
+ChineseInterface=0
 
 [NPCFlight]
 ; Nearby loaded NPCs currently following the player can follow full flight if their wings bind.
@@ -56,7 +59,8 @@ MaxActors=32
 FollowDistance=500.00
 
 [Keyboard]
-; DirectInput scan codes. Jump follows Skyrim's remapped Jump control.
+; Keyboard scan codes or mouse buttons: 256 left, 257 right, 258 middle, 259..263 extra.
+; 0 = unbound. Scrolling the wheel is not a button press. Jump follows Skyrim's mapping.
 ; Takeoff: release Jump after a normal jump, then press Jump again in the air.
 ; K: manual/free flight. Space flaps inside either mode. C: native freefall.
 ; Outside flight: short AIR tap+release takes off; hold glides until release.
@@ -65,17 +69,31 @@ FollowDistance=500.00
 CycleMode=37
 Land=46
 Descend=29
+; In sprint flight, tap Stunt while turning the view to roll. A sharper turn rolls faster.
+; Hold Jump to glide and pull up past 50 degrees. Release Jump while inverted to roll upright.
+; Defaults to X. If another Wingflight control already uses X, migration leaves Stunt unbound.
+Stunt=45
 
 [Gamepad]
 ; Raw XInput button masks, 0 = unbound. Jump follows the game mapping.
-; Bind CycleMode, Land and Descend in Mod Control Panel / Controls, then Apply and Save.
+; Bind CycleMode, Land, Descend and Stunt in Mod Control Panel / Controls, then Apply and Save.
 ; Jump and Sprint follow the game mapping. 0 = Unbound. Deadzone is INI-only.
 CycleMode=0
 Land=0
 Descend=0
+Stunt=0
 Deadzone=0.2
 
 [Flight]
+; Third-person flight with TDM. Face the camera heading while moving; orbit freely when hovering.
+; Off restores the original forward / diagonal assist and leaves strafing and backing up to TDM.
+ControlFlightFacing=1
+; Experimental horizontal thrust for the player's AWU dragon and feather wings.
+; In Free Flight, starts and turns redirect the stroke and shorten the return.
+; Lift adjusts to support the current hover height. Manual Flight needs wingbeats to accelerate.
+; Speed and Drag still apply. Acceleration and TurnResponse no longer set ordinary
+; horizontal thrust. Sprint, its brake, continuous flight and ground movement stay unchanged.
+WingbeatPropulsion=0
 ; Apply/save live. Default off: native overencumbrance blocks takeoff and held-Jump glide.
 ; Becoming overencumbered during flight/glide ends it through normal cleanup.
 ; 1 restores flight while overencumbered. Player only; ordinary jumps are unchanged.
@@ -94,11 +112,11 @@ GroundWingIdle=0
 GroundHoverHeight=0.70
 ; GroundWingIdle=0 only. Floor distance below (vertical ray) for normal-speed ground beats, Havok units 0.1..3.
 GroundBeatDistance=0.70
-; Shared target sink speed: manual wingbeats, held Descend in Free/Continuous flight, and Normal ground descent.
+; Shared target sink speed: Manual Flight at rest, held Descend in Free/Continuous flight, and Normal ground descent.
 ; Havok units/s 0.5..8. Continuous flight uses this directly; physical wingbeats adjust speed.
 ; Manual Space keeps full strength. Outside-flight held-Jump glide uses GlideFallSpeed instead.
 ; Beats swing the speed slightly around the target; near 8 a swing can pass Collision/MinImpactSpeed and cause damage.
-DescentSpeed=3.00
+DescentSpeed=5.00
 ; GroundWingIdle=1 only. Visual wingbeat speed, 10..200 percent; 75 is 25% slower, 200 is double speed.
 ; Manual Jump wingbeats keep normal speed. Apply/save live in the Flight panel.
 GroundWingIdleSpeedPercent=100.00
@@ -116,11 +134,12 @@ TurnResponse=12.00
 Acceleration=4.00
 Drag=1.20
 ; Total velocity lift budget per beat, delivered during visible downstroke progress.
-FlapImpulse=5.50
+FlapImpulse=6.50
 MaxRise=10.00
 ; Shared simulated downward acceleration (Havok units/s^2) in both flight modes.
-Gravity=5.00
+Gravity=6.00
 ; Glide speed limit without automatic wingbeat stamina and for outside-flight held Jump.
+; Also sets the low-speed sink reference during a sprint glide. Pitch and speed affect the actual sink.
 ; Continuous flight's held Descend uses DescentSpeed instead.
 GlideFallSpeed=3.00
 ; Maximum reduction of falling speed per second on entering held-Jump glide (0.1..30).
@@ -138,11 +157,42 @@ FlapSpeedFadeSeconds=3.00
 [Stamina]
 ; 0..100, once at the first visible manual downstroke, including takeoff/high-speed entry.
 ; Raising is not charged; canceled beats release their pending reservation.
-FlapCost=20.00
+FlapCost=10.00
 ; 0..100 per second in Free Flight; this remains a continuous drain.
 SustainPerSecond=0.00
 
-[Compatibility]
+[SprintFlight]
+; Sprint flight normally follows the camera. Angles are degrees from horizontal.
+; With beating wings, tap Jump in level flight or a dive to accelerate on release.
+; Hold Jump for 0.20 s to glide with spread wings without an acceleration beat.
+; Hold Descend during sprint flight to fold into a steep dive without moving the camera.
+; Release to follow the current view or resume a still-held Jump glide.
+; Pitch down to trade height for airspeed, then pull up to climb or level out.
+; A prolonged climb loses speed and stalls. Release to resume automatic control.
+; Climbing steeper than ClimbAngle: continuous large wingbeats; Space adds no sprint speed.
+ClimbAngle=20.00
+; Diving steeper than DiveAngle enters the same unpowered glide automatically.
+; The wings fold as the angle steepens. Pull up to open them and coast until
+; speed drops to normal sprint speed. Holding Jump overrides folding and recovery.
+DiveAngle=10.00
+; Full fold and dive multiplier angle, 10..85.94 degrees and at least 1 degree beyond DiveAngle.
+FullFoldAngle=70.00
+; AWU fold animation progress at FullFoldAngle; 100 folds the wings onto the back.
+MaxFoldPercent=90.00
+; Dive multiplier at FullFoldAngle. Wingbeat bonuses add on top. Set to 1 to disable extra folded acceleration.
+DiveSpeedMultiplier=2.00
+; Extra speed per second scales with actual descent and wing fold. A held Jump
+; adds none. Then seconds for the full fold bonus to fade when coasting.
+DiveAcceleration=0.90
+DiveSpeedFadeSeconds=3.00
+; Small flutter of the folded wings, as a percentage of the fold animation. 0 holds still.
+DiveShakePercent=3.00
+; Share of the open-wing flutter kept in the sprint glide, for the motion and its sound.
+; Folding in a dive fades the sound out. 100 keeps the normal glide flutter.
+GlideFlutterPercent=30.00
+
+)WF_INI"
+R"WF_INI([Compatibility]
 ; Suppress native sprint/exhaustion breathing during full airborne flight; preserves ground/NPC voices.
 ; Runtime dialogue conditions only; no voice files or saved forms are modified.
 MuteFlightSprintBreath=1
@@ -156,7 +206,7 @@ MuteFlightFootsteps=1
 ; Use the resource's drawn-weapon / spell-hand flight poses too.
 ; Custom BFCO/MCO attack slots keep their own animations unless separately adapted.
 PoseWhenWeaponsDrawn=1
-; Optional TDM V2 yaw control during armed/unarmed forward flight; no hard dependency.
+; Master switch for the optional TDM yaw interface, including the original forward-flight assist.
 ; Armed attacks/aim, blocking and TDM target lock retain their own facing control.
 TDMFlightFacing=1
 
@@ -166,12 +216,14 @@ TDMFlightFacing=1
 ; Flight/Gravity and Flight/FlapImpulse are shared by manual and free flight.
 ; The reference altitude schedules raising early enough to absorb descent near it.
 ; Velocity budget per automatic beat, NOT a height distance. Flight/MaxRise caps added lift.
+; With WingbeatPropulsion, ordinary automatic beats use only the lift required up to this limit.
 ; Lower impulse makes smaller hover excursions; very weak lift or slow raising can still lose altitude.
-AutoFlapImpulse=6.50
+AutoFlapImpulse=7.00
 ; Stamina once at the first visible automatic downstroke. 0 is free; manual Space uses Stamina/FlapCost.
 ; Raising is not charged. Canceled beats release their pending reservation.
 ; Stamina/SustainPerSecond remains a separate optional free-flight drain.
-AutoFlapCost=10.00
+AutoFlapCost=5.00
+; INI only: UpstrokeSeconds, DownstrokeSeconds and RecoveryRate are read at startup.
 ; Seconds for automatic raising and the resisted power downstroke.
 UpstrokeSeconds=0.65
 DownstrokeSeconds=0.34
@@ -180,8 +232,9 @@ DownstrokeSeconds=0.34
 RecoveryRate=0.90
 ; Manual Space uses FastUpstrokeSeconds/FastDownstrokeSeconds from the wing adapter INI.
 ; Hold Descend for physical wingbeats targeting Flight/DescentSpeed; Space can still climb.
-; Manual mode uses the same descending beats without Ctrl; automatic beats use AutoFlapCost.
-; Release resumes automatic hover at the new altitude. High-speed flight ignores Descend.
+; In Manual Flight the wings return to a raised resting pose without automatic descent beats.
+; Press Jump for a power stroke. Tap again at any point to queue one follow-up.
+; Release resumes automatic hover at the new altitude. For sprint dives see SprintFlight.
 
 [Body]
 ; Add flight-path elevation to the existing high-speed body pose (armed and unarmed).
@@ -194,7 +247,8 @@ HighSpeedPitchBlendSeconds=0.25
 ; Unarmed humanoid flight poses: native idle, movement and sprint entries.
 UnarmedFlightPoses=1
 ; Native flight-only pose transition times in seconds (0.05..3). Larger is slower.
-; Movement covers Hover <-> Forward Flight; sprint has separate in/out times.
+; Movement sets the return to hover. Player movement starts and direction changes use half this time.
+; Sprint has separate in/out times.
 ; These do not change physical acceleration or OAR's custom replacement blends.
 MovementBlendSeconds=0.75
 SprintBlendInSeconds=0.75
@@ -221,6 +275,8 @@ ArmedSprintLeanOutSeconds=0.5
 ArmedBanking=1
 
 ; Shared maximum left/right bank in degrees (0..45); 0 disables runtime banking for both states.
+; Gentle turns produce a smaller lean. The bank grows with the heading difference
+; between the camera and character, reaching full strength at 8 degrees.
 BankDegrees=20
 
 ; Shared seconds from flat to maximum bank, or maximum back to flat (0.05..3).
@@ -268,6 +324,31 @@ SpreadAmplitudeMultiplier=0.5
 ; Fairy/Chaurus: flight (including Descend) and held-Jump glide use the full jump loop at 4x.
 ; Sprint wing rate is 4x multiplied by this value. Ground animation is unchanged.
 FastFlapPlaybackMultiplier=1.20
+
+)WF_INI"
+R"WF_INI([WingSteering]
+; Player AWU dragon and feathered wings. Change these in Wing Steering, then Apply and Save.
+ForwardSweepDegrees=9.00
+BackwardSweepDegrees=22.00
+StrafeHeightDegrees=8.00
+StrafeAmplitudePercent=20.00
+CruiseStrafePercent=20.00
+TipDragDegrees=8.00
+TipLagSeconds=0.10
+ResponseSeconds=0.42
+WingTwistDegrees=12.00
+RedirectKickPercent=40.00
+OuterLeadPercent=5.00
+BrakeSpeedPercent=70.00
+BrakeLeanDegrees=20.00
+; Seconds the body waits before it swings into the brake pose. 0.08 starts during the brake wingbeat, 0.13 as it begins to slow you.
+BrakeBodyDelaySeconds=0.12
+; Sprint brake (animated in Wingflight - Brake Animation): speed each brake wingbeat takes away, m/s.
+; The brake beat repeats while more is left than the settle beat takes. 0 restores normal deceleration.
+BrakeImpulse=7.00
+; The settling wingbeat into hover, m/s, applied in full; the overshoot drifts back and settles.
+SettleImpulse=6.00
+BrakeReboundSeconds=0.80
 
 )WF_INI"
 R"WF_INI([Jump]
@@ -335,7 +416,7 @@ SwingDamping=5.00
 SwingInertia=2.00
 
 ; Armed third-person flight legs follow Hover, Forward Flight and Fast Flight HKX loops.
-; Uses the three optional local pose files first, otherwise the corresponding FAR resources.
+; Uses the installed flight pose set. FAR poses require Flying Animations - Resource.
 ; Changes between references use Body/MovementBlendSeconds and SprintBlendIn/OutSeconds.
 ; Upper-body animation/events and bone translations/scales stay authored.
 ; Body/ArmedSprintLean separately controls armed high-speed COM pitch.

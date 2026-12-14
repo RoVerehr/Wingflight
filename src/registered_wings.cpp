@@ -1,4 +1,5 @@
 #include "registered_wings.hpp"
+#include "callback_slot.hpp"
 #include "wing_appearance.hpp"
 #include "actor_state.hpp"
 #include "wing_registration_file.hpp"
@@ -44,7 +45,7 @@ struct Rig {
     explicit operator bool()const{return reason.empty()&&!bones.empty()&&!left.empty()&&left.size()==right.size();}
 };
 std::mutex registryMutex;
-std::vector<std::shared_ptr<WingProfile>> registrations,retiredProfiles;
+std::vector<std::shared_ptr<WingProfile>> registrations;
 std::unordered_map<const WingProfile*,std::unordered_set<RE::TESForm*>> resolvedForms;
 std::filesystem::path directory(){return std::filesystem::absolute("Data/SKSE/Plugins/Wingflight/Wings");}
 bool inside(Object* node,Object* root){for(unsigned i=0;node&&i<64;++i,node=node->parent)if(node==root)return true;return false;}
@@ -401,8 +402,8 @@ bool transformHookInstalled{};
 bool installTransformHook(){
     if(transformHookInstalled)return true;
     REL::Relocation<std::uintptr_t> table{RE::VTABLE_NiTransformController[0]};
-    const auto previous=*reinterpret_cast<const std::uintptr_t*>(table.address()+0x27*sizeof(void*));
-    if(!runtime::executableMemory(previous)||previous==reinterpret_cast<std::uintptr_t>(&TransformUpdate::thunk)){
+    const auto previous=runtime::checkedSlot(table.address(),0x27,TransformUpdate::thunk);
+    if(!previous){
         diagnostic::report("registration.transform-callback-unavailable","cannot retain procedural pose after model controllers",nullptr,fmt::format("target={:X}",previous));return false;}
     // The runtime slot consumes NiUpdateData* in RDX, despite the float
     // declaration in this CommonLib snapshot. Preserve the pointer across all
@@ -435,14 +436,14 @@ void loadWingRegistrations(){
     std::vector<std::filesystem::path> paths;
     for(std::filesystem::directory_iterator it(folder,error),end;it!=end&&!error;it.increment(error))if(it->path().extension()==".ini")paths.push_back(it->path());
     if(error){SKSE::log::error("Wing registration directory ignored: path={} reason={}; existing registrations retained",folder.string(),error.message());return;}
-    {std::lock_guard lock(registryMutex);retiredProfiles.insert(retiredProfiles.end(),registrations.begin(),registrations.end());registrations.clear();rigCache.clear();resolvedForms.clear();}
+    {std::lock_guard lock(registryMutex);registrations.clear();rigCache.clear();resolvedForms.clear();}
     std::sort(paths.begin(),paths.end());
     for(const auto& path:paths){
         char kind[64]{};GetPrivateProfileStringA("Wings","Template","",kind,sizeof(kind),path.string().c_str());if(!kind[0])continue;
         try{
             auto p=std::make_shared<WingProfile>(readWingRegistration(path));
             std::lock_guard lock(registryMutex);auto found=std::find_if(registrations.begin(),registrations.end(),[&](const auto& old){return old->registrationFile==p->registrationFile;});
-            if(found==registrations.end())registrations.push_back(p);else{retiredProfiles.push_back(*found);*found=p;}
+            if(found==registrations.end())registrations.push_back(p);else{*found=p;}
             SKSE::log::info("Wing registration loaded: file={} plugin={} effects={} armors={} template={}; model bindings are transient, INI rules persist",path.filename().string(),p->plugin,p->effectIDs.size(),p->armorIDs.size(),kind);
         }catch(const std::exception& e){SKSE::log::error("Wing registration rejected: file={} reason={}; other registrations retained",path.string(),e.what());}
     }
@@ -450,6 +451,7 @@ void loadWingRegistrations(){
 bool hasRegisteredWingSource(RE::Actor* actor){
     if(!actor||!actor->Is3DLoaded())return false;
     std::lock_guard lock(registryMutex);
+    if(registrations.empty())return false;
     const auto current=sources(actor);
     for(const auto& p:registrations){
         for(const auto& source:current)if(sourceMatches(*p,source))return true;
@@ -472,8 +474,8 @@ WingMatch findRegisteredWings(RE::Actor* actor){
         if(form&&std::none_of(current.begin(),current.end(),[&](const auto& s){return s.form==form;})&&actor->GetWornArmor(form->GetFormID(),true))current.push_back({form,nullptr,{},true});
     }
     for(const auto& p:registrations)for(const auto& source:current)if(sourceMatches(*p,source)){
-        if(p->wingTemplate==channel::Template::invisible)return {p.get(),source.effect,actor,nullptr,source.form};
-        if(source.model&&cachedRig(actor,source.model.get(),*p))return {p.get(),source.effect,actor,source.model.get(),source.form};
+        if(p->wingTemplate==channel::Template::invisible)return {p.get(),source.effect,actor,nullptr,source.form,nullptr,p};
+        if(source.model&&cachedRig(actor,source.model.get(),*p))return {p.get(),source.effect,actor,source.model.get(),source.form,nullptr,p};
     }
     return {};
 }
@@ -524,7 +526,7 @@ std::string saveWingRegistration(WingProfile p,bool fromScanner){
         WritePrivateProfileStringA(nullptr,nullptr,nullptr,path.string().c_str());
         auto next=std::make_shared<WingProfile>(readWingRegistration(path));
         {std::lock_guard lock(registryMutex);auto it=std::find_if(registrations.begin(),registrations.end(),[&](const auto& old){return old->registrationFile==next->registrationFile;});
-            if(it==registrations.end())registrations.push_back(next);else{retiredProfiles.push_back(*it);*it=next;}rigCache.clear();resolvedForms.clear();}
+            if(it==registrations.end())registrations.push_back(next);else{*it=next;}rigCache.clear();resolvedForms.clear();}
         SKSE::log::info("Wing registration saved: {}; player and NPC rules shared; unequipping retains the file",path.string());return {};
     }catch(const std::exception& e){SKSE::log::error("Wing registration save failed: {}",e.what());return e.what();}
 }
@@ -538,7 +540,7 @@ struct RegisteredWingRuntime::State : std::enable_shared_from_this<State> {
         legs::Quaternion center;bool centered{};std::optional<std::array<float,3>> tip;float inward{},highest{},lowest{};};
     std::mutex mutex;RE::ActorHandle actor;RE::NiPointer<Object> body,model,anchor;
     RE::NiMatrix3 referenceToAnchor;
-    const WingProfile* profile{};std::vector<Bone> bones;LogicalWings clocks;double flowTime{};
+    std::shared_ptr<const WingProfile> profile;std::vector<Bone> bones;LogicalWings clocks;double flowTime{};
     // Per pair: its own root-angle history for root-to-tip flow. Shared stroke
     // progress histories let a pair follow the driven stroke after its delay.
     std::array<channel::WingFlowHistory,channel::PoseSettings::maxPairs> flowHistory;
@@ -809,7 +811,7 @@ RegisteredWingRuntime::RegisteredWingRuntime()=default;
 RegisteredWingRuntime::~RegisteredWingRuntime(){release(false);}
 WingPlayback RegisteredWingRuntime::prepare(WingMatch match){
     WingAppearancePass appearance(match.owner?match.owner->Get3D(false):nullptr);
-    if(!registeredWing(match.profile)||!match.owner)return {};
+    if(!registeredWing(match.profile)||!match.owner||match.registration.get()!=match.profile)return {};
     if(match.profile->wingTemplate!=channel::Template::invisible&&!vampireSceneReady()){
         diagnostic::report("registration.scene-callback-unavailable","cannot animate registered wing bones",match.owner,match.profile->id);return {};}
     bool sameBones=match.profile->wingTemplate==channel::Template::invisible;Rig replacement;
@@ -820,19 +822,19 @@ WingPlayback RegisteredWingRuntime::prepare(WingMatch match){
         if(sameBones)for(unsigned i=0;i<rig.bones.size();++i){const auto& old=state_->bones[i].rig;const auto& next=rig.bones[i];
             if(old.node!=next.node||old.side!=next.side||old.depth!=next.depth||old.pair!=next.pair
                 ||std::abs(old.span-next.span)>.0001f||std::abs(old.parentSpan-next.parentSpan)>.0001f){sameBones=false;break;}}
-        if(!sameBones||state_->profile!=match.profile||state_->body.get()!=match.owner->Get3D(false)||state_->model.get()!=match.model)replacement=rig;
+        if(!sameBones||state_->profile.get()!=match.profile||state_->body.get()!=match.owner->Get3D(false)||state_->model.get()!=match.model)replacement=rig;
     }
-    if(state_){std::lock_guard lock(state_->mutex);const auto old=state_->profile;
+    if(state_){std::lock_guard lock(state_->mutex);const auto old=state_->profile.get();
         if(old&&old!=match.profile&&old->registrationFile==match.profile->registrationFile&&old->wingTemplate==match.profile->wingTemplate
             &&old->leftRoots==match.profile->leftRoots&&old->rightRoots==match.profile->rightRoots&&old->rootNode==match.profile->rootNode
             &&old->flapSequence==match.profile->flapSequence&&old->glideSequence==match.profile->glideSequence&&old->spreadSequence==match.profile->spreadSequence
             &&sameBones&&state_->body.get()==match.owner->Get3D(false)&&state_->model.get()==match.model){
             for(auto& b:state_->bones)b.editFrom=b.wrote?b.output:rotation(b.rig.node->local.rotate);
-            state_->editBlend=0;state_->clearFlow();state_->profile=match.profile;
+            state_->editBlend=0;state_->clearFlow();state_->profile=match.registration;
         }
     }
-    if(!state_||!sameBones||state_->profile!=match.profile||state_->body.get()!=match.owner->Get3D(false)||state_->model.get()!=match.model){
-        release(false);auto s=std::make_shared<State>();s->actor=match.owner->GetHandle();s->body.reset(match.owner->Get3D(false));s->model.reset(match.model);s->profile=match.profile;
+    if(!state_||!sameBones||state_->profile.get()!=match.profile||state_->body.get()!=match.owner->Get3D(false)||state_->model.get()!=match.model){
+        release(false);auto s=std::make_shared<State>();s->actor=match.owner->GetHandle();s->body.reset(match.owner->Get3D(false));s->model.reset(match.model);s->profile=match.registration;
         if(!s->body)return {};
         if(match.profile->wingTemplate!=channel::Template::invisible){
             if(!replacement)return {};

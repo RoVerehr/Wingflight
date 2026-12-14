@@ -127,6 +127,10 @@ inline FollowDecision followDecision(FollowEvidence e){
 inline bool followsPlayer(FollowEvidence e){
     return followDecision(e).follow;
 }
+// A roster may have holes. Keep the positions of actors already in flight.
+inline unsigned freeFormationSlot(std::uint64_t occupied){
+    return static_cast<unsigned>(std::countr_one(occupied));
+}
 inline Vec3 formationOffset(unsigned slot,float yaw,float separation){
     const float side=(static_cast<int>(slot%3)-1)*.9f;
     const float behind=-separation-static_cast<float>(slot/3);

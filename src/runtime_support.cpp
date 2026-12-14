@@ -27,13 +27,6 @@ bool runtimeReadable(const void* pointer,std::size_t bytes) {
     }
     return true;
 }
-bool runtimeExecutable(std::uintptr_t address) {
-    MEMORY_BASIC_INFORMATION info{};
-    return address&&VirtualQuery(reinterpret_cast<void*>(address),&info,sizeof(info))
-        &&info.State==MEM_COMMIT&&!(info.Protect&PAGE_GUARD)
-        &&(info.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY))
-        &&info.AllocationBase==reinterpret_cast<void*>(REL::Module::get().base());
-}
 namespace {
 const char* entryName(std::uint64_t id) {
     switch(id) {
@@ -89,7 +82,7 @@ bool callableEntry(std::uintptr_t actual,std::uint64_t id) {
             name,runtime::executableMemory(actual),runtimeReadable(reinterpret_cast<void*>(actual),16));
         logEntryTransfer(name,actual);return false;
     }
-    if(actual!=expected||!runtimeExecutable(actual)) {
+    if(actual!=expected) {
         SKSE::log::warn("Wing runtime compatibility: entry={} has an external callback; continuing through the current function, without replacing its code",name);
     }
     logEntryTransfer(name,actual);
