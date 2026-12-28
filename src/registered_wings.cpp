@@ -249,7 +249,11 @@ std::vector<Source> sources(RE::Actor* actor){
             result.push_back({part.item,nullptr,part.partClone,true,part.part});
     }
     if(const auto effects=actor->AsMagicTarget()->GetActiveEffectList()){
+        // the loop scans the whole active effect list, no entry cap and no result cap:
+        // a save can carry 400+ active effects and the provider may sit past index 256
+        // (the old code stopped at 256 entries / 96 results and missed it)
         for(auto effect:*effects){
+            // same actor + a valid wing provider (see wingProviderEffect)
             if(!effect||effect->target!=actor->AsMagicTarget()||!wingProviderEffect(effect))continue;
             bool attached=false;
             if(effect->hitEffects)for(auto visual:*effect->hitEffects){
