@@ -2,6 +2,7 @@
 #include "callback_slot.hpp"
 #include "wing_appearance.hpp"
 #include "actor_state.hpp"
+#include "effect_owner.hpp"
 #include "wing_registration_file.hpp"
 #include "wing_channel_pose.hpp"
 #include "wing_flow.hpp"
@@ -248,15 +249,13 @@ std::vector<Source> sources(RE::Actor* actor){
             result.push_back({part.item,nullptr,part.partClone,true,part.part});
     }
     if(const auto effects=actor->AsMagicTarget()->GetActiveEffectList()){
-        unsigned count{};
-        for(auto effect:*effects){if(++count>256||result.size()>=96)break;
-            if(!effect||effect->target!=actor->AsMagicTarget()||effect->flags.any(RE::ActiveEffect::Flag::kInactive,RE::ActiveEffect::Flag::kDispelled)||!effect->GetBaseObject())continue;
+        for(auto effect:*effects){
+            if(!effect||effect->target!=actor->AsMagicTarget()||!wingProviderEffect(effect))continue;
             bool attached=false;
             if(effect->hitEffects)for(auto visual:*effect->hitEffects){
                 if(!visual||visual->finished||visual->GetType()!=RE::TEMP_EFFECT_TYPE::kRefModel)continue;
                 auto model=static_cast<RE::ModelReferenceEffect*>(visual);
                 if(model->GetAttached()&&model->Get3D()){result.push_back({effect->GetBaseObject(),effect,RE::NiPointer<Object>(model->Get3D()),false});attached=true;}
-                if(result.size()>=96)break;
             }
             if(!attached)result.push_back({effect->GetBaseObject(),effect,{},false});
         }

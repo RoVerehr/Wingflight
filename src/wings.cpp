@@ -317,7 +317,7 @@ bool Wings::hasWingSource(RE::Actor* actor)const{
     if(hasRegisteredWingSource(actor)||isNativeVampireLord(actor))return true;
     if(const auto list=actor->AsMagicTarget()->GetActiveEffectList())for(const auto effect:*list)
         if(effect&&effect->target==actor->AsMagicTarget()
-            &&!effect->flags.any(RE::ActiveEffect::Flag::kInactive,RE::ActiveEffect::Flag::kDispelled)
+            &&wingProviderEffect(effect)
             &&effects_.contains(effect->GetBaseObject()))return true;
     return false;
 }
@@ -329,11 +329,12 @@ WingMatch Wings::find(RE::Actor* actor,bool ownedFlight,bool appearanceOnly) con
         bool stance{};
         if(!actor->GetGraphVariableBool("isLevitating",stance)||(!stance&&!ownedFlight))return {};
     }
-    if(const auto registered=findRegisteredWings(actor);registered.profile)return registered;
+    const auto registered=findRegisteredWings(actor);
+    if(registered.profile&&!registered.profile->animationless)return registered;
     WingMatch art,invisible;
     const auto active = actor->AsMagicTarget()->GetActiveEffectList();
     if (active&&artReady_)for (auto effect : *active) {
-        if (!effect || effect->flags.any(RE::ActiveEffect::Flag::kInactive, RE::ActiveEffect::Flag::kDispelled)) { continue; }
+        if (!effect || !wingProviderEffect(effect)) { continue; }
         const auto found = effects_.find(effect->GetBaseObject());
         if (found != effects_.end()) {
             // AWU's Jump input listener is player-only. NPCs use the same
@@ -348,6 +349,8 @@ WingMatch Wings::find(RE::Actor* actor,bool ownedFlight,bool appearanceOnly) con
             if(attached){art={found->second,effect,actor};break;}
         }
     }
+    if (art.profile) return art;
+    if (registered.profile) return registered;
     const bool skeletal=appearanceOnly?nativeVampireAppearanceEligible(actor):(nativeVampireFlightEligible(actor,ownedFlight)&&vampireSceneReady());
     const auto requested=isNativeVampireLord(actor)?vampireWingDriver():vampire::Driver::automatic;
     const auto selected=vampire::chooseDriver(requested,
