@@ -315,9 +315,10 @@ void Wings::updatePowerSound(WingMatch match,const WingPlayback& playback,bool p
 bool Wings::hasWingSource(RE::Actor* actor)const{
     if(!actor)return false;
     if(hasRegisteredWingSource(actor)||isNativeVampireLord(actor))return true;
+    // the active effect counts only when it can be a wing provider on this actor
     if(const auto list=actor->AsMagicTarget()->GetActiveEffectList())for(const auto effect:*list)
         if(effect&&effect->target==actor->AsMagicTarget()
-            &&!effect->flags.any(RE::ActiveEffect::Flag::kInactive,RE::ActiveEffect::Flag::kDispelled)
+            &&wingProviderEffect(effect)
             &&effects_.contains(effect->GetBaseObject()))return true;
     return false;
 }
@@ -329,11 +330,18 @@ WingMatch Wings::find(RE::Actor* actor,bool ownedFlight,bool appearanceOnly) con
         bool stance{};
         if(!actor->GetGraphVariableBool("isLevitating",stance)||(!stance&&!ownedFlight))return {};
     }
-    if(const auto registered=findRegisteredWings(actor);registered.profile)return registered;
+    const auto registered=findRegisteredWings(actor);
+    // a visible registered wing wins outright; an animationless (Template=Invisible)
+    // registration is held back until after the legacy Effects= loop, see below
+    if(registered.profile&&!registered.profile->animationless)return registered;
     WingMatch art,invisible;
     const auto active = actor->AsMagicTarget()->GetActiveEffectList();
+    // the legacy artifact loop runs before any animationless registration is used:
+    // an Invisible registration drives only wing branches (no model) and would
+    // otherwise shadow a real attached ART
     if (active&&artReady_)for (auto effect : *active) {
-        if (!effect || effect->flags.any(RE::ActiveEffect::Flag::kInactive, RE::ActiveEffect::Flag::kDispelled)) { continue; }
+        // the effect counts only when it is a wing provider on this actor
+        if (!effect || !wingProviderEffect(effect)) { continue; }
         const auto found = effects_.find(effect->GetBaseObject());
         if (found != effects_.end()) {
             // AWU's Jump input listener is player-only. NPCs use the same
@@ -348,6 +356,10 @@ WingMatch Wings::find(RE::Actor* actor,bool ownedFlight,bool appearanceOnly) con
             if(attached){art={found->second,effect,actor};break;}
         }
     }
+    // preference order: a visible legacy Effects= ART first, then an animationless
+    // (Template=Invisible) registration
+    if (art.profile) return art;
+    if (registered.profile) return registered;
     const bool skeletal=appearanceOnly?nativeVampireAppearanceEligible(actor):(nativeVampireFlightEligible(actor,ownedFlight)&&vampireSceneReady());
     const auto requested=isNativeVampireLord(actor)?vampireWingDriver():vampire::Driver::automatic;
     const auto selected=vampire::chooseDriver(requested,
